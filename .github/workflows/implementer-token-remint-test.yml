@@ -104,16 +104,16 @@ jobs:
       SLEEP_SECS: ${{ inputs.sleep_secs || '200' }}
       REMINT_SECS: ${{ inputs.remint_secs || '60' }}
     steps:
-      - uses: actions/checkout@v4 # the calling repo: a git repo with an origin, which `refresh` rewrites
+      - uses: actions/checkout@v7 # the calling repo: a git repo with an origin, which `refresh` rewrites
 
-      - uses: actions/checkout@v4 # fleet-skills (fresh-token.sh), same checkout the callable makes
+      - uses: actions/checkout@v7 # fleet-skills (fresh-token.sh), same checkout the callable makes
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
           ref: main
           token: ${{ secrets.FLEET_SKILLS_PAT }}
 
-      - uses: actions/checkout@v4 # the callable under test
+      - uses: actions/checkout@v7 # the callable under test
         with:
           repository: Aethrix-Labs/.github
           path: callable-src

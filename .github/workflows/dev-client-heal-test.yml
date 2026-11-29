@@ -98,13 +98,13 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs_on || '["self-hosted","fleet-mac"]') }}
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '90') }}
     steps:
-      - uses: actions/checkout@v4 # the product, at the workspace root: the step runs from a product's root
+      - uses: actions/checkout@v7 # the product, at the workspace root: the step runs from a product's root
         with:
           repository: ${{ inputs.product_repo || 'Aethrix-Labs/puzzle-pop' }}
           ref: ${{ inputs.product_ref || 'main' }}
           token: ${{ secrets.FLEET_SKILLS_PAT }}
 
-      - uses: actions/checkout@v4 # the callables under test
+      - uses: actions/checkout@v7 # the callables under test
         with:
           repository: Aethrix-Labs/.github
           path: callable-src

@@ -69,11 +69,11 @@ jobs:
       # "did it run out of turns?" test both read it, so they cannot drift apart.
       AGENT_MAX_TURNS: "180"
     steps:
-      - uses: actions/checkout@v4        # consumer repo at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7        # consumer repo at $GITHUB_WORKSPACE
         with:
           fetch-depth: 0                 # planner reads code + git history
 
-      - uses: actions/checkout@v4        # fleet-skills (CI skills under ci/)
+      - uses: actions/checkout@v7        # fleet-skills (CI skills under ci/)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
@@ -158,6 +158,62 @@ jobs:
           out.write_text(json.dumps(settings, indent=2), encoding="utf-8")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f'args=--settings "{out}"\n')
+
+      # checkout v7 keeps its token behind includeIf.gitdir, which claude-code-action@v1's cleanup does not follow,
+      # so git would send checkout's token instead of the action's App token, and the agent could keep using it.
+      # Remove this step once claude-code-action follows includeIf:
+      # https://github.com/anthropics/claude-code-action/issues/1721
+      - name: Remove checkout's git credential before the agent
+        shell: bash
+        run: |
+          failed=0
+          for dir in "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.fleet-ci"; do
+            config="$dir/.git/config"
+            # Without its own config, `git -C` would answer for the parent repo and the check would prove nothing.
+            if [ ! -f "$config" ]; then
+              echo "::error::strip checkout credential: $config is missing, so this checkout cannot be verified"
+              failed=1
+              continue
+            fi
+
+            # checkout v7: includeIf.gitdir:<dir>.path points to $RUNNER_TEMP/git-credentials-<uuid>.config
+            while IFS= read -r -d '' entry; do
+              key="${entry%%$'\n'*}"
+              file="${entry#*$'\n'}"
+              case "${file##*[/\\]}" in
+                git-credentials-*.config) ;;
+                *) continue ;; # not checkout's: left in place for the check below to report
+              esac
+              # Exits 5 when an earlier pass already removed the key. The check below is what decides.
+              git config --file "$config" --unset-all "$key" 'git-credentials-[0-9a-f-]+\.config$' || true
+              rm -f -- "$file" || true # the container-path entries name a file that does not exist on this host
+              if [ -e "$file" ]; then
+                echo "::error::strip checkout credential: could not delete the credentials file that $key points to"
+                failed=1
+              fi
+            done < <(git config --file "$config" --null --get-regexp '^includeif\.gitdir:.*\.path$' || true)
+
+            # checkout v4 layout: the header sits in .git/config itself
+            while IFS= read -r key; do
+              git config --file "$config" --unset-all "$key" || true
+            done < <(git config --file "$config" --name-only --get-regexp '^http\..*\.extraheader$' || true)
+
+            # Verify across every scope git reads here. --name-only: a header's value is a token and must not be logged.
+            # git config exits 1 for no match, 0 when something is left, and anything else means the check did not run.
+            rc=0
+            left="$(git -C "$dir" config --show-origin --name-only --get-regexp '^(includeif\..*\.path|http\..*\.extraheader)$')" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              while IFS= read -r line; do
+                echo "::error::strip checkout credential: still configured for $dir (origin, key): $line"
+              done <<< "$left"
+              failed=1
+            elif [ "$rc" -ne 1 ]; then
+              echo "::error::strip checkout credential: git config exited $rc for $dir, so the check did not run"
+              failed=1
+            fi
+          done
+          [ "$failed" -eq 0 ] || exit 1
+          echo "checkout's git credential is removed from the workspace and .fleet-ci (verified)"
 
       - name: Run lite-planner agent
         id: agent
@@ -424,7 +480,7 @@ jobs:
         # secrets included, into a log anyone with read access can open. The guard above sets
         # `transcript_path` only when it ran, i.e. the agent step failed.
         if: always() && steps.failure-entry.outputs.transcript_path != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
           name: lite-planner-transcript-${{ github.run_id }}-${{ github.run_attempt }}

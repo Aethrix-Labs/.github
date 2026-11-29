@@ -71,9 +71,9 @@ jobs:
       line4: ${{ steps.verdict.outputs.line4 }}
     steps:
       # The action configures git in the workspace, so give it a checkout like every callable does.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/checkout@v4 # the vended plugin, from the same place implementer-callable.yml gets it
+      - uses: actions/checkout@v7 # the vended plugin, from the same place implementer-callable.yml gets it
         if: matrix.route == 3
         with:
           repository: Aethrix-Labs/fleet-skills
