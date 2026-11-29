@@ -670,19 +670,65 @@ jobs:
             # route what it has rather than grind into a max-turns death — NOT raising
             # this further.
 
+      - name: Collect session artifacts
+        # Copies the screenshots and reports to a visible folder under runner.temp for the upload below.
+        # upload-artifact skips dot-folders by default, so listing .milestone-test-artifacts directly
+        # uploaded nothing from it. Do NOT fix that with include-hidden-files: it applies to every listed
+        # path, test harnesses and the agent (which holds secrets in its env) write into them, and Maestro's
+        # --debug-output keeps its log in a hidden .maestro/ tree. So: nothing hidden below these three
+        # folders is copied, and only the file types listed here. Traces, logs, videos and other JSON stay
+        # behind; they can carry cookies, env values or saved auth state.
+        # Never a gate: every path exits 0.
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set +e
+
+          DST="$RUNNER_TEMP/milestone-test-upload"
+          rm -rf "$DST"
+          mkdir -p "$DST"
+          FAILED=0
+
+          for NAME in .milestone-test-artifacts test-results playwright-report; do
+            SRC="${GITHUB_WORKSPACE}/${NAME}"
+            [ -d "$SRC" ] || continue
+            OUT="$DST/${NAME#.}" # no leading dot, or the upload would skip the copy too
+            # -mindepth 1 keeps the prune off the "." start point. -type f leaves symlinks behind.
+            # NUL-delimited with relative paths and no GNU-only `cp --parents`: fleet-mac has BSD cp.
+            # find | while runs in a subshell, so a failed copy is reported through the exit code.
+            (
+              cd "$SRC" || exit 1
+              find . -mindepth 1 -name '.*' -prune -o -type f \( \
+                  -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' -o -iname '*.gif' \
+                  -o -iname '*.html' -o -iname '*.xml' -o -iname '*.md' -o -name 'results.json' \
+                \) -print0 | {
+                  rc=0
+                  while IFS= read -r -d '' F; do
+                    { mkdir -p "$OUT/$(dirname "$F")" && cp "$F" "$OUT/$F"; } || rc=1
+                  done
+                  exit "$rc"
+                }
+            ) || FAILED=1
+          done
+
+          [ "$FAILED" -eq 0 ] || echo "::warning::milestone-test-callable: some session artifacts could not be copied, so the uploaded bundle is incomplete"
+          COUNT="$(find "$DST" -type f | wc -l | tr -d ' ')"
+          echo "::notice::milestone-test-callable: collected ${COUNT} screenshot and report file(s) for upload"
+          exit 0
+
       - name: Upload session artifacts
         # Screenshots + the suite's report. §23.9 evidence: a verification claim with
-        # nothing attached does not satisfy the bar. Never fails the run.
+        # nothing attached does not satisfy the bar. Never fails the run, but warns when
+        # there is nothing to attach.
         if: always()
         uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
           name: milestone-test-${{ inputs.milestone }}
-          path: |
-            .milestone-test-artifacts/**
-            test-results/**
-            playwright-report/**
-          if-no-files-found: ignore
+          path: ${{ runner.temp }}/milestone-test-upload/
+          if-no-files-found: warn
           retention-days: 30
 
       - name: Emit failure queue entry on agent death
