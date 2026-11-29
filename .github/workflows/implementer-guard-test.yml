@@ -54,7 +54,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4 # the callable under test (public repo: the default token reads it)
+      - uses: actions/checkout@v7 # the callable under test (public repo: the default token reads it)
         with:
           repository: Aethrix-Labs/.github
           ref: ${{ inputs.callable_ref || github.event.pull_request.head.sha || github.sha }}

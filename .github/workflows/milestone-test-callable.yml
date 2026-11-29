@@ -80,11 +80,11 @@ jobs:
               ;;
           esac
 
-      - uses: actions/checkout@v4 # consumer repo at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7 # consumer repo at $GITHUB_WORKSPACE
         with:
           fetch-depth: 0 # the session reads the milestone's diff + git history
 
-      - uses: actions/checkout@v4 # fleet-skills (CI skills under ci/)
+      - uses: actions/checkout@v7 # fleet-skills (CI skills under ci/)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
@@ -618,7 +618,7 @@ jobs:
         # Screenshots + the suite's report. §23.9 evidence: a verification claim with
         # nothing attached does not satisfy the bar. Never fails the run.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
           name: milestone-test-${{ inputs.milestone }}
@@ -877,7 +877,7 @@ jobs:
         # secrets included, into a log anyone with read access can open. The guard above sets
         # `transcript_path` only when it ran, i.e. the agent step failed.
         if: always() && steps.failure-entry.outputs.transcript_path != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
           name: milestone-test-transcript-${{ github.run_id }}-${{ github.run_attempt }}

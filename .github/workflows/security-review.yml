@@ -43,11 +43,11 @@ jobs:
     runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","fleet"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4 # consumer repo at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7 # consumer repo at $GITHUB_WORKSPACE
         with:
           fetch-depth: 0 # gitleaks needs full history; fetch-depth: 1 will silently scan ~nothing
 
-      - uses: actions/checkout@v4 # central repo (helpers + SKILL.md)
+      - uses: actions/checkout@v7 # central repo (helpers + SKILL.md)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
@@ -178,7 +178,7 @@ jobs:
         # help. --omit=optional drops them. See STANDARDS §17.13.
         run: npm audit --omit=dev --omit=optional --json > npm-audit.json || true
 
-      # pnpm:  (also requires `- uses: pnpm/action-setup@v4` BEFORE this step)
+      # pnpm:  (also requires `- uses: pnpm/action-setup@v6` BEFORE this step)
       # NOTE (pnpm and yarn): the aggregator parses npm's audit shape only, so the
       # .npm-audit-ignore.json allowlist and the gate count do not apply to these variants.
       # - name: Dep audit (pnpm)
@@ -218,7 +218,7 @@ jobs:
 
       - name: Upload deterministic artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: deterministic-findings
           path: |
@@ -240,11 +240,11 @@ jobs:
       pull-requests: write # write needed by pr-body-composer to PATCH the PR body via the GitHub REST API
       id-token: write # required by anthropics/claude-code-action@v1 for OIDC token exchange
     steps:
-      - uses: actions/checkout@v4 # consumer repo at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7 # consumer repo at $GITHUB_WORKSPACE
         with:
           fetch-depth: 0
 
-      - uses: actions/checkout@v4 # central repo (helpers + SKILL.md)
+      - uses: actions/checkout@v7 # central repo (helpers + SKILL.md)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
@@ -252,7 +252,7 @@ jobs:
           token: ${{ secrets.FLEET_SKILLS_PAT }} # fleet-skills is private; default GITHUB_TOKEN can't cross repos
 
       - name: Download deterministic findings
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: deterministic-findings
 
@@ -438,7 +438,7 @@ jobs:
 
       - name: Upload semantic artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: semantic-findings
           path: semantic-findings.json

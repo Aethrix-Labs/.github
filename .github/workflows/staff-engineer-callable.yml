@@ -83,11 +83,11 @@ jobs:
     runs-on: [self-hosted, "${{ inputs.runner_label }}"]
     timeout-minutes: 20 # STANDARDS §28.6
     steps:
-      - uses: actions/checkout@v4        # consumer repo (the entry's product) at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7        # consumer repo (the entry's product) at $GITHUB_WORKSPACE
         with:
           fetch-depth: 0                 # limit-3 check reads the PR diff
 
-      - uses: actions/checkout@v4        # fleet-skills (CI skills under ci/)
+      - uses: actions/checkout@v7        # fleet-skills (CI skills under ci/)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci

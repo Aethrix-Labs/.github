@@ -156,7 +156,7 @@ jobs:
           fi
           exit 0
 
-      - uses: actions/checkout@v4 # consumer repo at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7 # consumer repo at $GITHUB_WORKSPACE
         with:
           fetch-depth: 0 # needed for full git history (commit skill reads log)
 
@@ -168,7 +168,7 @@ jobs:
         # It must come after the checkout (which stamps the tracked files) and before the agent.
         run: touch "$RUNNER_TEMP/ui-self-check.marker"
 
-      - uses: actions/checkout@v4 # fleet-skills repo (CI skills under ci/)
+      - uses: actions/checkout@v7 # fleet-skills repo (CI skills under ci/)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
@@ -2014,7 +2014,7 @@ jobs:
         # secrets included, into a log anyone with read access can open. The guard sets
         # `transcript_path` only when it filed a failure (no tick-report, not reconciled).
         if: always() && steps.ensure-report.outputs.transcript_path != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
           name: implementer-transcript-${{ github.run_id }}-${{ github.run_attempt }}
@@ -2086,7 +2086,7 @@ jobs:
         # so one artifact per run attempt is the whole contract. Never a gate: continue-on-error, and
         # `ignore` rather than `warn` because the count check above already says when there is nothing.
         if: always() && steps.ui-self-check-collect.outputs.count != '0'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
           name: ui-self-check-${{ github.run_id }}-${{ github.run_attempt }}

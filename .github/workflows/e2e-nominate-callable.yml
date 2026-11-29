@@ -91,11 +91,11 @@ jobs:
               ;;
           esac
 
-      - uses: actions/checkout@v4 # consumer repo at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7 # consumer repo at $GITHUB_WORKSPACE
         with:
           fetch-depth: 0 # the nominator reads 8 days of git log and the re-proposal rule's history
 
-      - uses: actions/checkout@v4 # fleet-skills (CI skills under ci/)
+      - uses: actions/checkout@v7 # fleet-skills (CI skills under ci/)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
@@ -331,7 +331,7 @@ jobs:
         # print every tool result, secrets included, into a log anyone with read access can open.
         # The guard above sets `transcript_path` only when it ran, i.e. the agent step failed.
         if: always() && steps.failure-note.outputs.transcript_path != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
           name: e2e-nominate-transcript-${{ github.run_id }}-${{ github.run_attempt }}
@@ -364,11 +364,11 @@ jobs:
               ;;
           esac
 
-      - uses: actions/checkout@v4 # consumer repo at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7 # consumer repo at $GITHUB_WORKSPACE
         with:
           fetch-depth: 0 # the sweep compares origin/main, its own branch and per-spec commit history
 
-      - uses: actions/checkout@v4 # fleet-skills (CI skills under ci/)
+      - uses: actions/checkout@v7 # fleet-skills (CI skills under ci/)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
@@ -627,7 +627,7 @@ jobs:
         # print every tool result, secrets included, into a log anyone with read access can open.
         # The guard above sets `transcript_path` only when it ran, i.e. the agent step failed.
         if: always() && steps.failure-note.outputs.transcript_path != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
           name: e2e-removal-sweep-transcript-${{ github.run_id }}-${{ github.run_attempt }}

@@ -105,11 +105,11 @@ jobs:
               ;;
           esac
 
-      - uses: actions/checkout@v4 # consumer repo at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7 # consumer repo at $GITHUB_WORKSPACE
         with:
           fetch-depth: 0 # an incremental scan diffs against since_sha; a shallow clone would not reach it
 
-      - uses: actions/checkout@v4 # fleet-skills (CI skills under ci/)
+      - uses: actions/checkout@v7 # fleet-skills (CI skills under ci/)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
@@ -152,7 +152,7 @@ jobs:
           python3 "$SCOPE" "${ARGS[@]}" --out baseline-scope.json
 
       - name: Upload the scope
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: baseline-scope
           path: baseline-scope.json
@@ -166,10 +166,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4 # consumer repo at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7 # consumer repo at $GITHUB_WORKSPACE
         # The default depth: this job scans the working tree, never history, so it needs no history.
 
-      - uses: actions/checkout@v4 # fleet-skills (helpers + gitleaks baseline config)
+      - uses: actions/checkout@v7 # fleet-skills (helpers + gitleaks baseline config)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
@@ -344,7 +344,7 @@ jobs:
 
       - name: Upload the deterministic findings
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: deterministic-findings
           path: deterministic-findings.json
@@ -353,7 +353,7 @@ jobs:
 
       - name: Upload the raw tool output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: deterministic-raw
           path: |
@@ -392,11 +392,11 @@ jobs:
       matrix:
         chunk: ${{ fromJSON(needs.scope.outputs.chunks) }}
     steps:
-      - uses: actions/checkout@v4 # consumer repo at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7 # consumer repo at $GITHUB_WORKSPACE
         with:
           fetch-depth: 0
 
-      - uses: actions/checkout@v4 # fleet-skills (helpers + SKILL.md)
+      - uses: actions/checkout@v7 # fleet-skills (helpers + SKILL.md)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
@@ -404,14 +404,14 @@ jobs:
           token: ${{ secrets.FLEET_SKILLS_PAT }} # fleet-skills is private; default GITHUB_TOKEN can't cross repos
 
       - name: Download the scope
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: baseline-scope
 
       - name: Download the deterministic findings
         # A deterministic job that died before uploading must not take the semantic legs with it.
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: deterministic-findings
 
@@ -555,7 +555,7 @@ jobs:
       - name: Upload this leg's result object
         if: ${{ !cancelled() }}
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: run-metrics-leg-${{ matrix.chunk }}
           path: run-metrics-${{ matrix.chunk }}.json
@@ -575,7 +575,7 @@ jobs:
 
       - name: Upload this leg's findings
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: semantic-findings-${{ matrix.chunk }}
           path: semantic-findings-${{ matrix.chunk }}.json
@@ -606,11 +606,11 @@ jobs:
       pr_url: ${{ steps.pr.outputs.pr_url }}
       checks_started: ${{ steps.pr.outputs.checks_started }}
     steps:
-      - uses: actions/checkout@v4 # consumer repo at $GITHUB_WORKSPACE
+      - uses: actions/checkout@v7 # consumer repo at $GITHUB_WORKSPACE
         with:
           fetch-depth: 0
 
-      - uses: actions/checkout@v4 # fleet-skills (baseline-route.py)
+      - uses: actions/checkout@v7 # fleet-skills (baseline-route.py)
         with:
           repository: Aethrix-Labs/fleet-skills
           path: .fleet-ci
@@ -622,19 +622,19 @@ jobs:
       # fail: the script turns missing or partial coverage into complete: false.
       - name: Download the scope
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: baseline-scope
 
       - name: Download the deterministic findings
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: deterministic-findings
 
       - name: Download the semantic findings
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: semantic-findings-*
           merge-multiple: true
@@ -658,7 +658,7 @@ jobs:
       - name: Keep the routed backlog (recovery copy)
         if: ${{ !cancelled() && steps.route.outputs.backlog_changed == 'true' }}
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backlog-routed
           path: |
@@ -796,7 +796,7 @@ jobs:
     steps:
       - name: Download the legs' result objects
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: run-metrics-leg-*
           merge-multiple: true
