@@ -360,7 +360,7 @@ jobs:
 
           # No credential helper: one on a self-hosted runner must not be able to stand in for the token.
           if ! git -c credential.helper= push origin "$COMMIT:$REF"; then
-            echo "::error::the push to $REF with the re-minted token failed. A 403 naming github-actions[bot] means checkout's read-only credential was sent in its place."
+            echo "::error::the push to $REF with the re-minted token failed. A 403 'Write access to repository not granted' is what a leftover read-only checkout credential, sent in its place, gets; the next step names any that is left."
             exit 1
           fi
 
