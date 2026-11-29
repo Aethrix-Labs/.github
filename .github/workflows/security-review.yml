@@ -480,6 +480,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          # The commit this run reviewed. When the PR's head has moved past it, the composer writes
+          # nothing and leaves the body to the newer run.
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "${{ steps.gate.outputs.run }}" != "true" ]; then
             python3 .fleet-ci/ci/security-review/pr-body-composer.py \
@@ -545,6 +548,10 @@ jobs:
           AUTONOMOUS_TICK_TOKEN: ${{ secrets.AUTONOMOUS_TICK_TOKEN }}
           HUB_URL: https://sethgibson.com
           PR_URL: ${{ github.event.pull_request.html_url }}
+          # The commit this run reviewed. A run on a superseded commit can still go green and ping,
+          # so the ping names its commit for the hub to compare with the PR's current head
+          # (sobriety-tracker #127).
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # Best-effort by design: the PR is green and merge-worthy regardless
           # of whether this ping lands. A non-2xx or transport failure is
@@ -558,7 +565,7 @@ jobs:
             -X POST "$HUB_URL/api/autonomous/merge-ready" \
             -H "Authorization: Bearer $AUTONOMOUS_TICK_TOKEN" \
             -H "Content-Type: application/json" \
-            -d "{\"pr_url\":\"$PR_URL\"}") \
+            -d "{\"pr_url\":\"$PR_URL\",\"head_sha\":\"$HEAD_SHA\"}") \
             || { echo "::warning::merge-ready ping could not reach the hub — reconcile will recover"; exit 0; }
           echo "merge-ready → HTTP $code for $PR_URL"
           cat "$RUNNER_TEMP/merge-ready.out" 2>/dev/null || true
