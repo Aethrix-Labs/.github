@@ -20,6 +20,11 @@ name: implementer token re-minter (test)
 #   6. the throwaway ref is deleted;
 #   7. the stop step ends `serve` and removes the token directory.
 #
+# design-to-planning-callable.yml carries its own copy of those three steps. Before running anything, the
+# lift step compares the script of each with the implementer's, apart from the callable's name in its
+# messages, and fails on any other difference. So what passes here is the text both callables run. It
+# compares the `run:` blocks only, not the steps' other keys, their order or the agent step's env.
+#
 # WHY THE PUSH PROVES SOMETHING. The job's GITHUB_TOKEN, which checkout persists, is `contents: read`
 # (the `permissions:` block below caps it, whatever the caller grants). A leftover checkout credential is
 # sent in place of the token in the origin URL, so the push is refused. Keep `contents: read`: with
@@ -65,7 +70,7 @@ on:
         required: false
         default: '["ubuntu-latest"]'
       callable_ref:
-        description: "Ref of Aethrix-Labs/.github whose implementer-callable.yml steps are tested."
+        description: "Ref of Aethrix-Labs/.github whose implementer and design-to-planning steps are tested."
         type: string
         required: false
         default: "main"
@@ -87,7 +92,7 @@ on:
   workflow_dispatch:
     inputs:
       callable_ref:
-        description: "Ref of Aethrix-Labs/.github whose implementer-callable.yml steps are tested."
+        description: "Ref of Aethrix-Labs/.github whose implementer and design-to-planning steps are tested."
         type: string
         required: false
         default: "main"
@@ -143,8 +148,11 @@ jobs:
         run: |
           case "$SLEEP_SECS$REMINT_SECS" in ""|*[!0-9]*) echo "::error::sleep_secs and remint_secs must be whole numbers"; exit 1 ;; esac
           CALLABLE="callable-src/.github/workflows/implementer-callable.yml"
+          PLANNER="callable-src/.github/workflows/design-to-planning-callable.yml"
           echo "testing $CALLABLE at $(git -C callable-src rev-parse --short HEAD) ($CALLABLE_REF)"
-          # The text of one step's `run: |` block, de-indented. Matches the step by its exact name.
+          # The text of one step's `run: |` block in file $2, de-indented. Matches the step by its exact name.
+          # Blank lines are held until another script line follows, so what comes after the block (another
+          # step, or the end of the file) does not change the text.
           # awk reads the file itself and strips any CR: a `tr | awk` pipe breaks under pipefail, because
           # awk exits as soon as the step ends and a `tr` still writing gets SIGPIPE (seen on the Mac).
           extract() {
@@ -153,21 +161,37 @@ jobs:
               $0 == "      - name: " name { found = 1; next }
               found && !inrun && $0 == "        run: |" { inrun = 1; next }
               inrun {
-                if ($0 ~ /^          /) { print substr($0, 11); next }
-                if ($0 ~ /^[ ]*$/) { print ""; next }
+                if ($0 ~ /^[ ]*$/) { blanks++; next }
+                if ($0 ~ /^          /) {
+                  for (; blanks > 0; blanks--) print ""
+                  print substr($0, 11); next
+                }
                 exit
               }
               found && !inrun && $0 ~ /^      - / { exit }
-            ' "$CALLABLE"
+            ' "$2"
           }
-          extract "Start the GitHub token re-minter (fresh-token.sh serve)" > "$RUNNER_TEMP/remint-start.sh"
-          extract "Remove checkout's git credential before the agent" > "$RUNNER_TEMP/strip-credential.sh"
-          extract "Stop the GitHub token re-minter and remove its token" > "$RUNNER_TEMP/remint-stop.sh"
-          for F in remint-start strip-credential remint-stop; do
-            [ -s "$RUNNER_TEMP/$F.sh" ] || { echo "::error::could not find the $F step in $CALLABLE"; exit 1; }
-            bash -n "$RUNNER_TEMP/$F.sh" || { echo "::error::$F step does not parse"; exit 1; }
-            echo "lifted $F: $(wc -l < "$RUNNER_TEMP/$F.sh" | tr -d ' ') lines"
-          done
+          FAIL=0
+          # $1 is the file name for the lifted script, $2 the step's name.
+          lift() {
+            extract "$2" "$CALLABLE" > "$RUNNER_TEMP/$1.sh"
+            [ -s "$RUNNER_TEMP/$1.sh" ] || { echo "::error::could not find the $1 step in $CALLABLE"; exit 1; }
+            bash -n "$RUNNER_TEMP/$1.sh" || { echo "::error::$1 step does not parse"; exit 1; }
+            echo "lifted $1: $(wc -l < "$RUNNER_TEMP/$1.sh" | tr -d ' ') lines"
+            # design-to-planning's copy, with its own name in its messages swapped for the implementer's.
+            # A missing step extracts as empty, so it shows up as a difference too.
+            extract "$2" "$PLANNER" | sed 's/design-to-planning-callable:/implementer-callable:/g' > "$RUNNER_TEMP/$1.planner.sh"
+            if diff -u "$RUNNER_TEMP/$1.sh" "$RUNNER_TEMP/$1.planner.sh"; then
+              echo "ok: design-to-planning's $1 step is the implementer's"
+            else
+              echo "::error::the $1 step in $PLANNER is missing or differs from the one in $CALLABLE (- implementer, + design-to-planning). Change them together."
+              FAIL=1
+            fi
+          }
+          lift remint-start "Start the GitHub token re-minter (fresh-token.sh serve)"
+          lift strip-credential "Remove checkout's git credential before the agent"
+          lift remint-stop "Stop the GitHub token re-minter and remove its token"
+          exit "$FAIL"
 
       - name: Start the re-minter (the callable's own step text)
         shell: bash
