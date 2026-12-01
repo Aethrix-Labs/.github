@@ -5,15 +5,21 @@ name: dev client heal (test)
 # waiting for a real run to meet a stale client.
 #
 # It runs the callables' OWN step text, lifted out of the two files at run time (not a copy that could
-# drift), against a real checkout of a real Expo product (default: puzzle-pop):
+# drift), against a real checkout of each real Expo product in `products`, one job each. The defaults are the
+# two layouts: puzzle-pop (the app and `dev-client:rebuild` at the repo root) and petcare-companion (a pnpm
+# workspace with the app and the script in apps/mobile, the script's paths relative to there).
 #
 #   1. both callables carry the same script, and it parses;
-#   2. a slot-0 or unresolvable slot is refused and nothing is touched;
-#   3. MISSING: the product's dev client is uninstalled from this instance's slot simulator
+#   2. a repo where no package.json (root or apps/*) declares the script is skipped, and one where only an
+#      app declares it is not;
+#   3. a slot-0 or unresolvable slot is refused and nothing is touched;
+#   4. MISSING: the product's dev client is uninstalled from this instance's slot simulator
 #      (`xcrun simctl uninstall`, state "missing", exit 21) and node_modules is removed, as
-#      actions/checkout leaves a workspace; the implementer's step text then heals it: the check exits 0
-#      afterwards and `git status --porcelain` is empty;
-#   4. FRESH: the milestone-test copy of the step runs again and must do no rebuild (and no install).
+#      actions/checkout leaves a workspace; the implementer's step text then heals it: the rebuild runs in
+#      the product's `app_dir`, the job summary names that app and the bundle id, the check exits 0
+#      afterwards and names the same bundle id when run bare (as the agent's probe runs it), and
+#      `git status --porcelain` is empty;
+#   5. FRESH: the milestone-test copy of the step runs again and must do no rebuild (and no install).
 #
 # Start it on two instances at once (the thin caller's `concurrent` input) to see the machine-wide lock
 # serialize the two heals: every heal prints its lock_at and unlock_at, and one of them waits.
@@ -35,9 +41,10 @@ name: dev client heal (test)
 #       with: { callable_ref: <ref> }
 #       secrets: inherit
 #
-# It needs FLEET_SKILLS_PAT (as the callables do) to read the callable source and the product. It rebuilds a
-# real dev client, so a run takes as long as `dev-client:rebuild` does, and it leaves a fresh client on the
-# instance's slot simulator. Never prints a secret.
+# It needs FLEET_SKILLS_PAT (as the callables do) to read the callable source and the products. It rebuilds a
+# real dev client per product, one product at a time, so a run takes as long as their `dev-client:rebuild`
+# scripts do, and it leaves a fresh client of each on the slot simulator of the instance that ran it. Never
+# prints a secret.
 
 on:
   workflow_call:
@@ -52,16 +59,11 @@ on:
         type: string
         required: false
         default: "main"
-      product_repo:
-        description: "An Expo product that declares dev-client:rebuild and the fingerprint runtimeVersion policy."
+      products:
+        description: "JSON array, one job per entry: {repo, ref, app_dir}. Each is an Expo product that declares dev-client:rebuild and uses the fingerprint runtimeVersion policy; app_dir is where the heal must run it."
         type: string
         required: false
-        default: "Aethrix-Labs/puzzle-pop"
-      product_ref:
-        description: "Ref of the product to check out."
-        type: string
-        required: false
-        default: "main"
+        default: '[{"repo":"Aethrix-Labs/puzzle-pop","ref":"main","app_dir":"."},{"repo":"Aethrix-Labs/petcare-companion","ref":"main","app_dir":"apps/mobile"}]'
       timeout_minutes:
         description: "Job timeout."
         type: string
@@ -74,16 +76,11 @@ on:
         type: string
         required: false
         default: "main"
-      product_repo:
-        description: "An Expo product that declares dev-client:rebuild and the fingerprint runtimeVersion policy."
+      products:
+        description: "JSON array, one job per entry: {repo, ref, app_dir}. Each is an Expo product that declares dev-client:rebuild and uses the fingerprint runtimeVersion policy; app_dir is where the heal must run it."
         type: string
         required: false
-        default: "Aethrix-Labs/puzzle-pop"
-      product_ref:
-        description: "Ref of the product to check out."
-        type: string
-        required: false
-        default: "main"
+        default: '[{"repo":"Aethrix-Labs/puzzle-pop","ref":"main","app_dir":"."},{"repo":"Aethrix-Labs/petcare-companion","ref":"main","app_dir":"apps/mobile"}]'
       timeout_minutes:
         description: "Job timeout."
         type: string
@@ -95,13 +92,18 @@ permissions:
 
 jobs:
   heal:
+    strategy:
+      fail-fast: false # one product's failure must not hide the other's result
+      max-parallel: 1 # one product at a time, so the test occupies one instance
+      matrix:
+        product: ${{ fromJSON(inputs.products || '[{"repo":"Aethrix-Labs/puzzle-pop","ref":"main","app_dir":"."},{"repo":"Aethrix-Labs/petcare-companion","ref":"main","app_dir":"apps/mobile"}]') }}
     runs-on: ${{ fromJSON(inputs.runs_on || '["self-hosted","fleet-mac"]') }}
     timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '90') }}
     steps:
       - uses: actions/checkout@v7 # the product, at the workspace root: the step runs from a product's root
         with:
-          repository: ${{ inputs.product_repo || 'Aethrix-Labs/puzzle-pop' }}
-          ref: ${{ inputs.product_ref || 'main' }}
+          repository: ${{ matrix.product.repo }}
+          ref: ${{ matrix.product.ref }}
           token: ${{ secrets.FLEET_SKILLS_PAT }}
 
       - uses: actions/checkout@v7 # the callables under test
@@ -153,6 +155,8 @@ jobs:
 
       - name: This job's slot and simulator
         shell: bash
+        env:
+          PRODUCT: ${{ matrix.product.repo }}
         run: |
           . scripts/lib/fleet-slot.sh
           SLOT="$(fleet_slot)"
@@ -162,10 +166,47 @@ jobs:
           echo "SLOT=$SLOT" >> "$GITHUB_ENV"
           echo "UDID=$UDID" >> "$GITHUB_ENV"
           {
-            echo "### dev client heal test: \`$RUNNER_NAME\`, slot $SLOT"
+            echo "### dev client heal test: \`$PRODUCT\` on \`$RUNNER_NAME\`, slot $SLOT"
             echo ""
-            echo "Simulator \`$UDID\`. Callables at \`$(git -C callable-src rev-parse --short HEAD)\`."
+            echo "Simulator \`$UDID\`. Product at \`$(git rev-parse --short HEAD)\`. Callables at \`$(git -C callable-src rev-parse --short HEAD)\`."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The guard skips only when no package.json declares the script
+        shell: bash
+        run: |
+          set +e # a non-zero exit is data here, not an abort
+          FAIL=0
+          # Throwaway repos outside the work tree. FLEET_SLOT=0 ends the step right after the guard, so no
+          # simulator is touched on either side: a repo that passes the guard is refused, one that does not skips.
+          fixture() {
+            local dir="$RUNNER_TEMP/guard-$1"
+            rm -rf "$dir"; mkdir -p "$dir/scripts/lib" "$dir/apps/api" "$dir/apps/mobile"
+            echo 'fleet_slot() { echo "${FLEET_SLOT}"; }' > "$dir/scripts/lib/fleet-slot.sh"
+            : > "$dir/scripts/lib/dev-client-check.mjs"
+            echo '{"scripts":{"test":"true"}}' > "$dir/package.json"
+            echo '{"scripts":{}}' > "$dir/apps/api/package.json"
+            echo '{"name":"mobile"}' > "$dir/apps/mobile/package.json"
+            echo "$dir"
+          }
+          expect() {
+            local label="$1" dir="$2" want="$3" out="$RUNNER_TEMP/guard.out" rc
+            ( cd "$dir" && env FLEET_SLOT=0 GITHUB_STEP_SUMMARY=/dev/null bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/heal-implementer.sh" ) > "$out" 2>&1; rc=$?
+            if [ "$rc" -eq 0 ] && grep -q "$want" "$out"; then
+              echo "ok: $label"
+            else
+              echo "::error::$label: expected '$want' (exit $rc)"; sed 's/^/  | /' "$out"; FAIL=1
+            fi
+          }
+          NONE="$(fixture none)"
+          expect "no package.json declares it: skipped" "$NONE" 'heal skipped: neither package.json nor any apps'
+          APP="$(fixture app)"
+          echo '{"scripts":{"dev-client:rebuild":"true"}}' > "$APP/apps/mobile/package.json"
+          expect "only an app declares it: past the guard" "$APP" 'dev-client heal refused'
+          ROOT_ONLY="$(fixture root)"
+          echo '{"scripts":{"dev-client:rebuild":"true"}}' > "$ROOT_ONLY/package.json"
+          rm -rf "$ROOT_ONLY/apps"
+          expect "only the root declares it, with no apps/: past the guard" "$ROOT_ONLY" 'dev-client heal refused'
+          exit "$FAIL"
 
       - name: A slot 0 or unresolvable slot is refused, and nothing is touched
         shell: bash
@@ -200,6 +241,7 @@ jobs:
           BUNDLE="$(printf '%s' "$JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).bundleId||"")}catch(e){}})')"
           [ -n "$BUNDLE" ] || { echo "::error::no bundle id from the check (is the fingerprint runtimeVersion policy in use?): $JSON"; exit 1; }
           echo "bundle id $BUNDLE; state before the test starts: $(printf '%s' "$JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(String(JSON.parse(s).state)))')"
+          echo "BUNDLE=$BUNDLE" >> "$GITHUB_ENV"
           xcrun simctl uninstall "$UDID" "$BUNDLE" || echo "(nothing to uninstall: it was not installed)"
           RC=0
           fleet_dev_client_check "$UDID" > "$RUNNER_TEMP/made-stale.json" || RC=$?
@@ -215,6 +257,9 @@ jobs:
         # The callable's step has timeout-minutes 35; give the test step a little more.
         timeout-minutes: 45
         shell: bash
+        env:
+          APP_DIR: ${{ matrix.product.app_dir }}
+          PRODUCT: ${{ matrix.product.repo }}
         run: |
           . scripts/lib/fleet-slot.sh
           set +e # a non-zero exit is data here, not an abort
@@ -235,9 +280,26 @@ jobs:
           [ "$(kv after)" = "fresh" ] || { echo "::error::expected after=fresh, got '$(kv after)'"; FAIL=1; }
           [ "$(kv rebuilt)" = "yes" ] || { echo "::error::expected rebuilt=yes, got '$(kv rebuilt)'"; FAIL=1; }
 
-          # The check, independently of the step's own re-check.
-          fleet_dev_client_check "$UDID" >/dev/null 2>&1; CRC=$?
+          # The rebuild ran from the directory this product's layout calls for, and the summary names the app and
+          # the bundle id that were healed.
+          RAN="$(grep '^dev-client heal: running ' "$RUNNER_TEMP/heal-A.log" | tail -n 1)"
+          case "$RAN" in
+            *" run dev-client:rebuild in $APP_DIR") echo "ok: the rebuild ran in $APP_DIR" ;;
+            *) echo "::error::expected the rebuild to run in $APP_DIR, the log says '$RAN'"; FAIL=1 ;;
+          esac
+          WANT="App \`$APP_DIR\`, bundle id \`$BUNDLE\`"
+          if grep -qF "| Healed | $WANT |" "$RUNNER_TEMP/heal-A.summary"; then
+            echo "ok: the summary names $APP_DIR and $BUNDLE"
+          else
+            echo "::error::the summary does not name: $WANT"; FAIL=1
+          fi
+
+          # The check, independently of the step's own re-check, run bare as the agent's tooling probe runs it
+          # (the helper with --udid only, from the repo root): it must be fresh, for the same app and bundle id.
+          BARE="$(node scripts/lib/dev-client-check.mjs --udid "$UDID" 2>/dev/null)"; CRC=$?
           if [ "$CRC" -eq 0 ]; then echo "ok: the check exits 0 on the healed slot"; else echo "::error::the check exits $CRC after the heal"; FAIL=1; fi
+          SEEN="$(printf '%s\n' "$BARE" | tail -n 1 | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const v=JSON.parse(s),p=require("path");process.stdout.write(v.state+" "+(p.relative(process.cwd(),v.appDir)||".")+" "+v.bundleId)}catch(e){}})')"
+          if [ "$SEEN" = "fresh $APP_DIR $BUNDLE" ]; then echo "ok: a bare check reads $SEEN"; else echo "::error::a bare check reads '$SEEN', expected 'fresh $APP_DIR $BUNDLE'"; FAIL=1; fi
           # The work tree must hold nothing the agent could commit.
           PORC="$(git status --porcelain)"
           if [ -z "$PORC" ]; then echo "ok: git status --porcelain is empty"; else echo "::error::git status --porcelain is not empty after the heal:"; echo "$PORC" | head -20; FAIL=1; fi
@@ -253,6 +315,8 @@ jobs:
 
           {
             echo ""
+            echo "\`$PRODUCT\`: \`$RES\`"
+            echo ""
             echo "| Scenario | Result | Wall time | Install | Lock wait | Rebuild |"
             echo "|---|---|---|---|---|---|"
             echo "| missing -> heal | \`$(kv before)\` -> \`$(kv after)\` | $(( END - START ))s | $(kv install)s | $(kv lock_wait)s | $(kv build)s |"
@@ -264,6 +328,8 @@ jobs:
 
       - name: FRESH, the milestone-test callable's step text does no rebuild
         shell: bash
+        env:
+          APP_DIR: ${{ matrix.product.app_dir }}
         run: |
           set +e # a non-zero exit is data here, not an abort
           FAIL=0
@@ -279,10 +345,16 @@ jobs:
           [ "$RC" -eq 0 ] || { echo "::error::the step exited $RC"; FAIL=1; }
           [ "$(kv before)" = "fresh" ] || { echo "::error::expected before=fresh, got '$(kv before)'"; FAIL=1; }
           [ "$(kv rebuilt)" = "no" ] || { echo "::error::expected rebuilt=no, got '$(kv rebuilt)'"; FAIL=1; }
-          if grep -q 'rebuilding on slot\|installing dependencies'"$RUNNER_TEMP/heal-B.log"; then
+          if grep -q 'rebuilding on slot\|installing dependencies\|dev-client heal: running ' "$RUNNER_TEMP/heal-B.log"; then
             echo "::error::a fresh client must do no install and no rebuild"; FAIL=1
           else
             echo "ok: no install, no rebuild"
+          fi
+          WANT="App \`$APP_DIR\`, bundle id \`$BUNDLE\`."
+          if grep -qxF "$WANT" "$RUNNER_TEMP/heal-B.summary"; then
+            echo "ok: the summary names $APP_DIR and $BUNDLE"
+          else
+            echo "::error::the summary does not name: $WANT"; FAIL=1
           fi
           PORC="$(git status --porcelain)"
           [ -z "$PORC" ] || { echo "::error::git status --porcelain is not empty:"; echo "$PORC" | head; FAIL=1; }
