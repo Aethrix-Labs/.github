@@ -888,6 +888,8 @@ jobs:
           # log. Asserting "max-turns, crash, or infra" without looking names a cause the log can
           # contradict, so branch on the result object; where it cannot be read, say so.
           #   max-turns   subtype error_max_turns, or num_turns at/near the cap
+          #   usage-limit api_error_status 429, or api_error usage_limit_reached: the Claude usage limit stopped the
+          #               run (is_error true, subtype success). 529 overloaded and other API errors stay `crash`
           #   crash       is_error true, a non-success subtype, or no result object in the transcript
           #   clean-exit  subtype success, is_error false, turns well under the cap
           #   pre-flight  the agent step failed and no transcript exists: the action died in its own setup,
@@ -899,7 +901,7 @@ jobs:
           fi
           CAP="${AGENT_MAX_TURNS:-}"
           case "$CAP" in ""|*[!0-9]*) CAP="" ;; esac
-          R_KIND=""; R_SUBTYPE=""; R_ERR=""; R_TURNS=""; R_BG=""; R_DONE=""; R_STOP=""
+          R_KIND=""; R_SUBTYPE=""; R_ERR=""; R_TURNS=""; R_BG=""; R_DONE=""; R_STOP=""; R_API_STATUS=""; R_API_ERR=""
           if [ -f "$EXEC_FILE" ] && command -v jq >/dev/null 2>&1; then
             R_LINE="$(jq -r -s '
                 [.[] | if type == "array" then .[] else . end | select(type == "object" and .type == "result")] | last
@@ -907,9 +909,11 @@ jobs:
                   else ["result", (.subtype | tostring), (.is_error | tostring), (.num_turns | tostring),
                        ((.subagent_stats | objects | .started_in_background | numbers) // "" | tostring),
                        ((.subagent_stats | objects | .completed | numbers) // "" | tostring),
-                       ((.stop_reason | strings) // "")] | join("|")
+                       ((.stop_reason | strings) // ""),
+                       ((.api_error_status | numbers) // "" | tostring),
+                       ((.api_error | strings) // "")] | join("|")
                   end' "$EXEC_FILE" 2>/dev/null || true)"
-            IFS='|' read -r R_KIND R_SUBTYPE R_ERR R_TURNS R_BG R_DONE R_STOP <<< "$R_LINE" || true
+            IFS='|' read -r R_KIND R_SUBTYPE R_ERR R_TURNS R_BG R_DONE R_STOP R_API_STATUS R_API_ERR <<< "$R_LINE" || true
             # These land in the JSON body below: keep them to plain tokens.
             R_SUBTYPE="$(printf '%s' "$R_SUBTYPE" | tr -cd 'A-Za-z0-9_-' | head -c 64)"
             case "$R_ERR" in true|false) ;; *) R_ERR="" ;; esac
@@ -918,6 +922,8 @@ jobs:
             case "$R_BG" in ""|*[!0-9]*) R_BG="" ;; esac
             case "$R_DONE" in ""|*[!0-9]*) R_DONE="" ;; esac
             R_STOP="$(printf '%s' "$R_STOP" | tr -cd 'A-Za-z0-9_-' | head -c 32)"
+            case "$R_API_STATUS" in ""|*[!0-9]*) R_API_STATUS="" ;; esac
+            R_API_ERR="$(printf '%s' "$R_API_ERR" | tr -cd 'A-Za-z0-9_-' | head -c 64)"
           fi
           CAUSE="unknown"
           BG_WAIT=""
@@ -926,6 +932,8 @@ jobs:
           elif [ "$R_KIND" = "result" ]; then
             if [ "$R_SUBTYPE" = "error_max_turns" ] || { [ -n "$R_TURNS" ] && [ -n "$CAP" ] && [ "$R_TURNS" -ge $((CAP * 9 / 10)) ]; }; then
               CAUSE="max-turns"
+            elif [ "$R_API_STATUS" = "429" ] || [ "$R_API_ERR" = "usage_limit_reached" ]; then
+              CAUSE="usage-limit"
             elif [ "$R_ERR" = "true" ] || { [ -n "$R_SUBTYPE" ] && [ "$R_SUBTYPE" != "success" ]; }; then
               CAUSE="crash"
             elif [ "$R_SUBTYPE" = "success" ] && [ "$R_ERR" = "false" ] && [ -n "$R_TURNS" ] && [ -n "$CAP" ]; then
@@ -956,7 +964,7 @@ jobs:
             PF_ATTEMPT="claude-code-action failed before the agent started: it wrote no transcript, so no agent session ran. Its own error line could not be read from inside the job (check-run annotations and the job log are only populated once the job completes), so it is not quoted here; it is in the log of the agent step.${PF_BOT}"
             PF_RECO="Read the first lines of the agent step's log in the run for the action's error. If it says 'non-human actor' or allowed_bots, the run was started by a bot: re-dispatch it as a person (the hub's Plan / Retry runs under GITHUB_MERGE_TOKEN as sgibson53, which passes). Any other pre-flight error is an action setup problem, not a budget or agent failure: fix what the log names, then re-dispatch."
           fi
-          echo "::notice::shakedown-callable: agent result cause=${CAUSE} subtype=${R_SUBTYPE:-?} is_error=${R_ERR:-?} turns=${R_TURNS:-?}/${CAP:-?} bg_started=${R_BG:-?} bg_completed=${R_DONE:-?} stop_reason=${R_STOP:-?}"
+          echo "::notice::shakedown-callable: agent result cause=${CAUSE} subtype=${R_SUBTYPE:-?} is_error=${R_ERR:-?} turns=${R_TURNS:-?}/${CAP:-?} bg_started=${R_BG:-?} bg_completed=${R_DONE:-?} stop_reason=${R_STOP:-?} api_error_status=${R_API_STATUS:-?} api_error=${R_API_ERR:-?}"
 
           # The transcript is the only record of the agent's final message ("why did it stop"); the
           # runner's temp dir is wiped at job end. Hand it to the upload step below.
@@ -1000,7 +1008,8 @@ jobs:
               ASK="Read the failing 'Verify the close-write invariant' step, then fix docs/test-sessions.json for ${SD_SESSION} by hand or re-dispatch the pass. Do not merge a PR from this run until the sidecar passes check-test-sessions-sidecar.py."
               RECO="This is a bug in the run or in the shakedown skill's close rule, not a flaky runner: read what the agent wrote before re-dispatching. If the PR already merged, the sidecar on main holds the gap and fixing it is the first move."
             fi
-          elif [ "$LAST_PHASE" = "unknown" ] && [ -z "${AGENT_CONCLUSION:-}" ]; then
+          # A usage limit hit before the first breadcrumb is not a startup failure: it takes the cause text.
+          elif [ "$LAST_PHASE" = "unknown" ] && [ -z "${AGENT_CONCLUSION:-}" ] && [ "$CAUSE" != "usage-limit" ]; then
             # No phase AND no agent result: the action died at startup (it rejected the trigger event,
             # or its own setup failed), so the phase-based advice below would be a wrong guess.
             ATTEMPT="claude-code-action failed at startup, before any skill phase ran (no phase breadcrumb, no agent result). Usually the action rejected the trigger event (Unsupported event type) or its setup failed. Event: ${GITHUB_EVENT_NAME}. Run: $RUN_URL"
@@ -1030,6 +1039,16 @@ jobs:
               max-turns)
                 ATTEMPT="claude-code-action used ${R_TURNS} of ${CAP} turns (result subtype ${R_SUBTYPE}), at or near its turn cap, before the skill's own exit path."
                 RECO="Died at phase '${LAST_PHASE}'. ${MANY_WORD} may exceed the cap in one pass; ${REDISPATCH}. The turn cap is an unmeasured estimate - if this recurs on a modest batch, raise AGENT_MAX_TURNS." ;;
+              usage-limit)
+                if [ "$SD_NOTES" = "true" ]; then
+                  TITLE="[$SLUG] shakedown notes pass hit the Claude usage limit"
+                  ASK="Wait for the Claude usage limit to reset, then re-dispatch the notes pass from the hub. Nothing to inspect or fix. If the run left a PR open on a shakedown-notes/ branch, merge or close it first."
+                else
+                  TITLE="[$SLUG] shakedown hit the Claude usage limit on ${SD_SESSION}"
+                  ASK="Wait for the Claude usage limit to reset, then re-dispatch the routing pass for ${SD_SESSION} from the hub. Nothing to inspect or fix."
+                fi
+                ATTEMPT="The run hit the Claude usage limit at ${R_TURNS:-unknown} of ${CAP:-unknown} turns (api_error_status ${R_API_STATUS:-none}, api_error ${R_API_ERR:-none}) before the skill's own exit path."
+                RECO="Died at phase '${LAST_PHASE}'. Nothing is wrong with the product or the pass. Re-dispatch once the limit resets; ${REDISPATCH}. The agent's final message in the transcript artifact should name the reset time." ;;
               crash)
                 if [ "$R_KIND" = "none" ]; then
                   ATTEMPT="claude-code-action ended without a result object in its transcript (a crash or infra error) before the skill's own exit path."
@@ -1057,6 +1076,13 @@ jobs:
           fi
           ATTEMPT="${ATTEMPT}${CLOSE_NOTE}${TRANSCRIPT_NOTE}"
 
+          # A machine-readable mark for a usage-limit death. Not a blocking category. A rejected post-run check
+          # (the first branch above) keeps its own card and is not marked.
+          CATEGORY_FIELD=""
+          if [ "$CAUSE" = "usage-limit" ] && [ "$AGENT_OUTCOME" = "failure" ]; then
+            CATEGORY_FIELD="\"category\": \"usage-limit\","
+          fi
+
           if [ -n "$QUEUE_SERVICE_ROLE_KEY" ]; then
             # request_id: the run ID plus, from the second attempt on, the attempt number. This card's
             # `workflow-failed` variant retries through rerun-failed-jobs, which keeps the run ID and
@@ -1071,7 +1097,7 @@ jobs:
             fi
             REQUEST_ID=$(printf '%s' "$REQ_SEED" | sha256sum | cut -d' ' -f1)
             # `variant: workflow-failed` is the existing class-A variant (QUEUE_TAXONOMY §5), the same one
-            # milestone-test-callable's guard stamps. No new category is coined here. The packet carries no
+            # milestone-test-callable's guard stamps; the only category is usage-limit, set above. The packet carries no
             # run_id: the shakedown skill generates none, and substituting $GITHUB_RUN_ID would name the
             # workflow run rather than an activity trail (§18.1a).
             curl -sf -X POST "${HUB}/api/v1/queue/entries" \
@@ -1082,6 +1108,7 @@ jobs:
                 \"request_id\": \"$REQUEST_ID\",
                 \"entry_type\": \"exception\",
                 \"variant\": \"workflow-failed\",
+                ${CATEGORY_FIELD}
                 \"agent_name\": \"shakedown\",
                 \"product_slug\": \"$SLUG\",
                 \"title\": \"$TITLE\",

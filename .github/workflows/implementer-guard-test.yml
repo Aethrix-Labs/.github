@@ -8,6 +8,8 @@ name: implementer failure guard and sleep guard (test)
 #        - agent step cancelled, no transcript  -> runner-lost (retry apt, do not split, WIP ref said);
 #        - the existing causes keep their precedence (pre-flight, unknown, max-turns, crash, the rebasing
 #          override), a cancelled step with a readable result object keeps that object's cause;
+#        - a Claude usage limit (429 or usage_limit_reached) -> usage-limit with its own title, ask and
+#          category; a real crash and a 529 overload stay crash; max-turns is checked first;
 #        - the card carries no `category` for runner-lost (the hub auto-retries only `pre-flight`);
 #        - this run's recorded outcome with no tick-report -> report-undelivered (the tick-report carries
 #          that outcome and the PR, no transcript is uploaded); a stale, unreadable or unrecordable
@@ -244,6 +246,69 @@ jobs:
           check "crash wins over cancelled (transcript without a result)" "$(cat "$LOG")" "cause=crash"
           run_case failure-maxturns "building:M2.31" AGENT_OUTCOME=failure AGENT_EXECUTION_FILE="$T/transcripts/maxturns.json"
           check "max-turns on a failed step" "$(cat "$LOG")" "cause=max-turns"
+
+          # === 5b. A Claude usage limit is its own cause, not a crash =========================================
+          # The fields of the result object that run 47229505313 (sobriety-tracker, 2026-12-03) died with.
+          result() { # result <name> <jq object merged over an errored 45-turn result>
+            jq -nc "[{type: \"result\", subtype: \"success\", is_error: true, num_turns: 45, stop_reason: \"stop_sequence\"} + $2]" \
+              > "$T/transcripts/$1.json"
+          }
+          result usage-limit   '{api_error_status: 429, api_error: "usage_limit_reached", api_error_type: "rate_limit_error",
+                                 result: "You have hit your 5-hour limit"}'
+          result status-429    '{api_error_status: 429}'
+          result error-only    '{api_error: "usage_limit_reached"}'
+          result real-crash    '{subtype: "error_during_execution", api_error_status: null}'
+          result overloaded    '{api_error_status: 529, api_error_type: "overloaded_error"}'
+          result limit-at-cap  '{num_turns: 170, api_error_status: 429, api_error: "usage_limit_reached"}'
+          result hostile       '{api_error_status: 429, api_error: "x\", \"category\": \"pre-flight|y"}'
+
+          # cause_case <fixture> <expected cause>: run the guard on it and print which cause it got
+          TABLE=""
+          cause_case() {
+            run_case "$1" "testing:M2.31" AGENT_OUTCOME=failure AGENT_EXECUTION_FILE="$T/transcripts/$1.json"
+            GOT="$(sed -n 's/.*agent result cause=\([a-z-]*\).*/\1/p' "$LOG" | head -n 1)"
+            TABLE="${TABLE}  $1 -> ${GOT:-none}"$'\n'
+            check "cause is $2" "$(cat "$LOG")" "cause=$2 "
+            Q="$(queue)"; valid_json
+          }
+
+          cause_case usage-limit usage-limit
+          check "notice carries the fields" "$(cat "$LOG")" "api_error_status=429 api_error=usage_limit_reached"
+          check "title"                  "$(jq -r .title <<<"$Q")" "implementer hit the Claude usage limit on M2"
+          check "attempt: turns of cap"  "$(jq -r '.attempts[0]' <<<"$Q")" "hit the Claude usage limit at 45 of 180 turns"
+          check "reco: nothing wrong"    "$(jq -r .recommendation <<<"$Q")" "Nothing is wrong with the product or the step"
+          check "reco: re-dispatch"      "$(jq -r .recommendation <<<"$Q")" "Re-dispatch once the limit resets"
+          check "ask: wait"              "$(jq -r .ask <<<"$Q")" "Wait for the Claude usage limit to reset"
+          check "category"               "$(jq -r .category <<<"$Q")" "usage-limit"
+          check "variant unchanged"      "$(jq -r .variant <<<"$Q")" "workflow-failed"
+          check "tick outcome unchanged" "$(tick | jq -r .outcome)" "workflow-failed"
+          refute "no crash wording"      "$Q" "crash or infra"
+
+          cause_case status-429 usage-limit
+          cause_case error-only usage-limit
+
+          cause_case real-crash crash
+          check "crash title unchanged"  "$(jq -r .title <<<"$Q")" "implementer workflow failed on M2"
+          check "crash ask unchanged"    "$(jq -r .ask <<<"$Q")" "Inspect the workflow run log"
+          check "crash reco unchanged"   "$(jq -r .recommendation <<<"$Q")" "retry is apt"
+          refute "no category"           "$Q" '"category"'
+
+          cause_case overloaded crash
+          check "notice shows the 529"   "$(cat "$LOG")" "api_error_status=529"
+
+          cause_case maxturns max-turns
+          refute "no category"           "$Q" '"category"'
+          cause_case limit-at-cap max-turns # max-turns is checked first
+
+          cause_case hostile usage-limit  # the api_error string lands in the card, so it is cut to a token
+          check "sanitized token"        "$(jq -r '.attempts[0]' <<<"$Q")" "api_error xcategorypre-flighty)"
+          check "category not replaced"  "$(jq -r .category <<<"$Q")" "usage-limit"
+
+          run_case usage-limit-rebasing "rebasing" AGENT_OUTCOME=failure AGENT_EXECUTION_FILE="$T/transcripts/usage-limit.json"
+          Q="$(queue)"; valid_json
+          check "rebasing advice"        "$(jq -r .recommendation <<<"$Q")" "Died while rebasing"
+          check "and the wait advice"    "$(jq -r .recommendation <<<"$Q")" "wait for it to reset first"
+          printf 'cause per fixture transcript:\n%s' "$TABLE"
 
           # === 6. A skill that already reported leaves the guard idle ========================================
           run_case reported "building:M2.31" AGENT_OUTCOME=cancelled
