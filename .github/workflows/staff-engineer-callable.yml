@@ -24,8 +24,9 @@ name: staff-engineer (callable)
 #      counted on the /staff-engineer page); a red run in the Actions tab is the alarm.
 #   2. Read-only token. contents: read + id-token: write. This agent writes no commit, opens
 #      no PR and edits no file, so it is never handed a write token.
-# The consumer repo is the entry's product, checked out at $GITHUB_WORKSPACE like every
-# other callable. A fleet-level entry dispatches the hub's stub with entry_product_slug empty.
+# The entry's product repo is checked out at $GITHUB_WORKSPACE: the consumer repo, like every
+# other callable, or `product_repo` when a stub triages for a product that has no stub of its
+# own. A fleet-level entry dispatches the hub's stub with entry_product_slug empty.
 
 on:
   workflow_call:
@@ -41,6 +42,11 @@ on:
         default: ""
       entry_product_slug:
         description: "product_slug of the entry being triaged, passed to the agent as SE_ENTRY_PRODUCT_SLUG. Empty means a fleet-level entry (the hub's stub is the host repo then, and its code is incidental)."
+        type: string
+        required: false
+        default: ""
+      product_repo:
+        description: "owner/repo to check out instead of the caller's, for a product with no stub of its own. Empty, or the caller itself, means the caller's repo. If it cannot be checked out the run falls back to the caller's repo, and the agent treats the dispatch as mis-routed."
         type: string
         required: false
         default: ""
@@ -83,9 +89,29 @@ jobs:
     runs-on: [self-hosted, "${{ inputs.runner_label }}"]
     timeout-minutes: 20 # STANDARDS §28.6
     steps:
-      - uses: actions/checkout@v7        # consumer repo (the entry's product) at $GITHUB_WORKSPACE
+      - name: Check out the product repo (not the caller's)
+        id: product-checkout
+        if: inputs.product_repo != '' && inputs.product_repo != github.repository
+        continue-on-error: true            # a triage on the packet alone beats no triage
+        uses: actions/checkout@v7
         with:
-          fetch-depth: 0                 # limit-3 check reads the PR diff
+          repository: ${{ inputs.product_repo }}
+          token: ${{ secrets.FLEET_SKILLS_PAT }} # private product repo; the job token cannot cross repos
+          persist-credentials: false       # the agent has Bash and must never be able to read this token here
+          fetch-depth: 0                   # limit-3 check reads the PR diff
+
+      - name: Warn that the product repo could not be checked out
+        if: steps.product-checkout.outcome == 'failure'
+        shell: bash
+        env:
+          PRODUCT_REPO: ${{ inputs.product_repo }}
+        run: |
+          echo "::warning::staff-engineer: could not check out $PRODUCT_REPO; falling back to $GITHUB_REPOSITORY, so the agent treats this dispatch as mis-routed"
+
+      - uses: actions/checkout@v7          # consumer repo at $GITHUB_WORKSPACE, unless the step above got the product
+        if: steps.product-checkout.outcome != 'success'
+        with:
+          fetch-depth: 0                   # limit-3 check reads the PR diff
 
       - uses: actions/checkout@v7        # fleet-skills (CI skills under ci/)
         with:
@@ -93,6 +119,7 @@ jobs:
           path: .fleet-ci
           ref: main
           token: ${{ secrets.FLEET_SKILLS_PAT }} # fleet-skills is private; default GITHUB_TOKEN can't cross repos
+          persist-credentials: false # nothing later fetches here, and the agent must not be able to read this token
 
       - name: Install Claude Code CLI (job-private HOME)
         # Pre-installs the CLI under a job-private HOME so concurrent jobs do not collide in the
@@ -177,6 +204,8 @@ jobs:
           # HUB_BASE_URL sends every write to production whichever hub the run was aimed at.
           SE_HUB_URL: ${{ inputs.hub_url }}
           SE_ENTRY_PRODUCT_SLUG: ${{ inputs.entry_product_slug }}
+          # The repo actually at $GITHUB_WORKSPACE (owner/repo): what the slug is checked against.
+          SE_CHECKOUT_REPO: ${{ steps.product-checkout.outcome == 'success' && inputs.product_repo || github.repository }}
           # claude-code-action exports a GitHub App installation token to the agent as
           # GITHUB_TOKEN, and that token lacks actions: read. gh prefers GH_TOKEN, so this
           # hands the agent's gh calls the job token (read-only, repo-scoped, actions: read
@@ -212,16 +241,26 @@ jobs:
               `$SE_PRODUCT_REPO` or `./product/`, read it as this: there is no such variable
               and no such directory. `.fleet-ci/` is the vended skill bundle, never evidence
               about the entry.
-            - Entry product slug: $SE_ENTRY_PRODUCT_SLUG. This repo is $GITHUB_REPOSITORY.
+            - Entry product slug: $SE_ENTRY_PRODUCT_SLUG. The checked-out repo is
+              $SE_CHECKOUT_REPO. This run was dispatched from $GITHUB_REPOSITORY, which may be
+              a different repo. Compare the slug with the repo name in $SE_CHECKOUT_REPO, never
+              with $GITHUB_REPOSITORY or the git remote (both can name the calling repo).
               - Empty: a fleet-level entry. The repo you are in is the hub's stub and is
                 incidental — skip every repo-derived input and classify from the packet and
                 the trail.
-              - Non-empty and it matches this repo's name: read the repo as the skill
-                describes, scoped to the step or section the entry names.
-              - Non-empty and it does NOT match this repo's name: the dispatch was
+              - Non-empty and it matches the checked-out repo's name: read the repo as the
+                skill describes, scoped to the step or section the entry names.
+              - Non-empty and it does NOT match the checked-out repo's name: the dispatch was
                 mis-routed. Say so in `reasoning` and in a `::warning::` naming both, lower
                 confidence, and read NO code from this repo. A confident `resolve` grounded
                 in the wrong product's source is the worst output this agent can produce.
+            - When $SE_CHECKOUT_REPO differs from $GITHUB_REPOSITORY, your `gh` token cannot
+              read the checked-out repo's runs, logs or PRs. A 404 or 403 from them is that
+              limit, not a deleted run or a regression: skip the rung and say so in
+              `reasoning`. Read a diff with local `git`, and never `git fetch` or `git pull`:
+              `origin` points at the calling repo, so a fetched ref would be that repo's. If
+              the diff that limit 3 needs is not already local, the outcome is `pass` or
+              `reframe`.
           claude_args: |
             --model ${{ inputs.model }}
             --effort ${{ inputs.effort }}
