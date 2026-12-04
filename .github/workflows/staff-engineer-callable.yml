@@ -252,7 +252,18 @@ jobs:
               echo "run $ID is $STATUS; waiting"
               sleep 10
             done
-            fetch "$D/run.json" gh run view "$ID" --repo "$PRODUCT_REPO" --json conclusion,status,workflowName,event,headBranch,headSha,url,jobs
+            fetch "$D/run.json" gh run view "$ID" --repo "$PRODUCT_REPO" --json attempt,startedAt,conclusion,status,workflowName,event,headBranch,headSha,url,jobs
+            # Everything unqualified is the LATEST attempt. A run re-run since the card was filed
+            # holds the failure in an earlier one, so fetch up to two of those as well.
+            LAST="$(gh run view "$ID" --repo "$PRODUCT_REPO" --json attempt --jq .attempt 2>/dev/null)" || LAST=""
+            case "$LAST" in ''|*[!0-9]*) LAST=1 ;; esac
+            N=$(( LAST - 1 ))
+            while [ "$N" -ge 1 ] && [ "$N" -ge $(( LAST - 2 )) ]; do
+              fetch "$D/attempt-$N.json" gh run view "$ID" --repo "$PRODUCT_REPO" --attempt "$N" --json attempt,startedAt,conclusion,status,jobs
+              fetch "$D/log-failed-attempt-$N.txt" gh run view "$ID" --repo "$PRODUCT_REPO" --attempt "$N" --log-failed
+              fetch "$D/log-attempt-$N.txt" gh run view "$ID" --repo "$PRODUCT_REPO" --attempt "$N" --log
+              N=$(( N - 1 ))
+            done
             if [ -n "$STATUS" ] && [ "$STATUS" != "completed" ]; then
               echo "log-failed.txt, log.txt: the run was still $STATUS after waiting; logs exist only once it completes" >> "$D/errors.txt"
               echo "::warning::staff-engineer: run $ID is still $STATUS; no log fetched"
@@ -339,7 +350,10 @@ jobs:
               $SE_EVIDENCE_DIR:
               - `runs/<run id>/`: `run.json` (conclusion and jobs), `log-failed.txt` and
                 `log.txt` (the full log). Read these wherever the skill says `gh run view`.
-                This is its run-log rung: count it as `run-log` in `evidence_used`.
+                This is its run-log rung: count it as `run-log` in `evidence_used`. Those
+                three are the run's latest attempt. If it was re-run, earlier attempts are
+                `attempt-<n>.json`, `log-failed-attempt-<n>.txt` and `log-attempt-<n>.txt`:
+                read the attempt the card is about (`startedAt` against when it was posted).
               - `pulls/<number>/`: `pr.json` and `diff.patch`. This is the PR-diff rung, and
                 the diff limit 3 needs.
               A file is there only if it was fetched whole, and `errors.txt` beside it says why
