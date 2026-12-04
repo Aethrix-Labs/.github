@@ -27,6 +27,9 @@ name: staff-engineer (callable)
 # The entry's product repo is checked out at $GITHUB_WORKSPACE: the consumer repo, like every
 # other callable, or `product_repo` when a stub triages for a product that has no stub of its
 # own. A fleet-level entry dispatches the hub's stub with entry_product_slug empty.
+# In the `product_repo` case the job token cannot read that repo's runs or PRs, so a step fetches
+# the ones the entry links BEFORE the agent starts, with FLEET_SKILLS_PAT (needs Contents,
+# Actions and Pull requests: read). The agent reads files; it is never handed that token.
 
 on:
   workflow_call:
@@ -192,6 +195,91 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f'args=--settings "{out}"\n')
 
+      - name: Fetch the product repo's linked run logs and PR diffs
+        if: steps.product-checkout.outcome == 'success'
+        continue-on-error: true            # missing evidence lowers confidence; it never fails the triage
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.FLEET_SKILLS_PAT }} # this step only; the agent never gets it
+          QUEUE_SERVICE_ROLE_KEY: ${{ secrets.QUEUE_SERVICE_ROLE_KEY }}
+          SE_HUB_URL: ${{ inputs.hub_url }}
+          ENTRY_ID: ${{ inputs.entry_id }}
+          PRODUCT_REPO: ${{ inputs.product_repo }}
+          OUT: ${{ runner.temp }}/se-evidence
+        run: |
+          # Portable to the Mac (bash 3.2, BSD tools). Prints ids and byte counts only, never content.
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          ENTRY="$OUT/entry.json"
+          HUB="${SE_HUB_URL:-${HUB_BASE_URL:-https://sethgibson.com}}"
+          CODE="$(curl -s -m 30 -o "$ENTRY" -w '%{http_code}' \
+            -H "x-service-role-key: $QUEUE_SERVICE_ROLE_KEY" \
+            -H "User-Agent: aethrix-fleet-ci/1.0 (staff-engineer)" \
+            "$HUB/api/v1/queue/entries/$ENTRY_ID")" || CODE=000
+          case "$CODE" in
+            2*) ;;
+            *) rm -f "$ENTRY"; echo "::warning::staff-engineer: could not read the entry ($CODE); no run logs or PR diffs fetched"; exit 0 ;;
+          esac
+
+          # Only links into PRODUCT_REPO: the entry's text must not steer this token anywhere else.
+          REPO_RE="${PRODUCT_REPO//./[.]}"
+          linked() { # $1 = actions/runs | pull. Newest three.
+            grep -oiE "github[.]com/$REPO_RE/$1/[0-9]+" "$ENTRY" | grep -oE '[0-9]+$' | sort -rnu | head -n 3
+          }
+          fetch() { # $1 = file to write, rest = command. The file exists only if it was fetched whole.
+            local out="$1"; shift
+            if "$@" > "$out.tmp" 2> "$out.err"; then
+              mv "$out.tmp" "$out"
+              echo "fetched ${out#"$OUT"/} ($(wc -c < "$out" | tr -d ' ') bytes)"
+            else
+              { echo "$(basename "$out"):"; cat "$out.err"; } >> "$(dirname "$out")/errors.txt"
+              rm -f "$out.tmp"
+              echo "::warning::staff-engineer: could not fetch ${out#"$OUT"/}: $(head -n 1 "$out.err")"
+            fi
+            rm -f "$out.err"
+          }
+
+          # A card is often filed while its run is still going, and logs exist only once the run
+          # completes. Wait for that, on one deadline shared by every run, inside timeout-minutes.
+          DEADLINE=$(( $(date +%s) + 150 ))
+          for ID in $(linked actions/runs); do
+            D="$OUT/runs/$ID"; mkdir -p "$D"
+            while :; do
+              STATUS="$(gh run view "$ID" --repo "$PRODUCT_REPO" --json status --jq .status 2>/dev/null)" || STATUS=""
+              # An unreadable status falls through: the fetches below record why.
+              [ -n "$STATUS" ] && [ "$STATUS" != "completed" ] && [ "$(date +%s)" -lt "$DEADLINE" ] || break
+              echo "run $ID is $STATUS; waiting"
+              sleep 10
+            done
+            fetch "$D/run.json" gh run view "$ID" --repo "$PRODUCT_REPO" --json attempt,startedAt,conclusion,status,workflowName,event,headBranch,headSha,url,jobs
+            # Everything unqualified is the LATEST attempt. A run re-run since the card was filed
+            # holds the failure in an earlier one, so fetch up to two of those as well.
+            LAST="$(gh run view "$ID" --repo "$PRODUCT_REPO" --json attempt --jq .attempt 2>/dev/null)" || LAST=""
+            case "$LAST" in ''|*[!0-9]*) LAST=1 ;; esac
+            N=$(( LAST - 1 ))
+            while [ "$N" -ge 1 ] && [ "$N" -ge $(( LAST - 2 )) ]; do
+              fetch "$D/attempt-$N.json" gh run view "$ID" --repo "$PRODUCT_REPO" --attempt "$N" --json attempt,startedAt,conclusion,status,jobs
+              fetch "$D/log-failed-attempt-$N.txt" gh run view "$ID" --repo "$PRODUCT_REPO" --attempt "$N" --log-failed
+              fetch "$D/log-attempt-$N.txt" gh run view "$ID" --repo "$PRODUCT_REPO" --attempt "$N" --log
+              N=$(( N - 1 ))
+            done
+            if [ -n "$STATUS" ] && [ "$STATUS" != "completed" ]; then
+              echo "log-failed.txt, log.txt: the run was still $STATUS after waiting; logs exist only once it completes" >> "$D/errors.txt"
+              echo "::warning::staff-engineer: run $ID is still $STATUS; no log fetched"
+              continue
+            fi
+            fetch "$D/log-failed.txt" gh run view "$ID" --repo "$PRODUCT_REPO" --log-failed
+            fetch "$D/log.txt" gh run view "$ID" --repo "$PRODUCT_REPO" --log
+          done
+          for NUM in $(linked pull); do
+            D="$OUT/pulls/$NUM"; mkdir -p "$D"
+            fetch "$D/pr.json" gh pr view "$NUM" --repo "$PRODUCT_REPO" --json number,title,state,mergedAt,baseRefName,headRefName,headRefOid,files
+            fetch "$D/diff.patch" gh pr diff "$NUM" --repo "$PRODUCT_REPO"
+          done
+          rm -f "$ENTRY"
+          [ -d "$OUT/runs" ] || [ -d "$OUT/pulls" ] || echo "the entry links no run or PR in $PRODUCT_REPO"
+
       - name: Run staff-engineer agent
         uses: anthropics/claude-code-action@v1
         env:
@@ -206,6 +294,8 @@ jobs:
           SE_ENTRY_PRODUCT_SLUG: ${{ inputs.entry_product_slug }}
           # The repo actually at $GITHUB_WORKSPACE (owner/repo): what the slug is checked against.
           SE_CHECKOUT_REPO: ${{ steps.product-checkout.outcome == 'success' && inputs.product_repo || github.repository }}
+          # Run logs and PR diffs fetched for it above. Empty unless another repo was checked out.
+          SE_EVIDENCE_DIR: ${{ steps.product-checkout.outcome == 'success' && format('{0}/se-evidence', runner.temp) || '' }}
           # claude-code-action exports a GitHub App installation token to the agent as
           # GITHUB_TOKEN, and that token lacks actions: read. gh prefers GH_TOKEN, so this
           # hands the agent's gh calls the job token (read-only, repo-scoped, actions: read
@@ -255,12 +345,24 @@ jobs:
                 confidence, and read NO code from this repo. A confident `resolve` grounded
                 in the wrong product's source is the worst output this agent can produce.
             - When $SE_CHECKOUT_REPO differs from $GITHUB_REPOSITORY, your `gh` token cannot
-              read the checked-out repo's runs, logs or PRs. A 404 or 403 from them is that
-              limit, not a deleted run or a regression: skip the rung and say so in
-              `reasoning`. Read a diff with local `git`, and never `git fetch` or `git pull`:
-              `origin` points at the calling repo, so a fetched ref would be that repo's. If
-              the diff that limit 3 needs is not already local, the outcome is `pass` or
-              `reframe`.
+              read the checked-out repo, so do not call `gh` against it. Before you started,
+              the workflow fetched that repo's runs and PRs which the entry links, into
+              $SE_EVIDENCE_DIR:
+              - `runs/<run id>/`: `run.json` (conclusion and jobs), `log-failed.txt` and
+                `log.txt` (the full log). Read these wherever the skill says `gh run view`.
+                This is its run-log rung: count it as `run-log` in `evidence_used`. Those
+                three are the run's latest attempt. If it was re-run, earlier attempts are
+                `attempt-<n>.json`, `log-failed-attempt-<n>.txt` and `log-attempt-<n>.txt`:
+                read the attempt the card is about (`startedAt` against when it was posted).
+                A log can run to many MB: search or tail it, never read one whole.
+              - `pulls/<number>/`: `pr.json` and `diff.patch`. This is the PR-diff rung, and
+                the diff limit 3 needs.
+              A file is there only if it was fetched whole, and `errors.txt` beside it says why
+              one is not. A missing file or folder means "not obtained", not a deleted run or
+              broken wiring: skip the rung and say so in `reasoning`. Read any other diff with
+              local `git`, and never `git fetch` or `git pull`: `origin` points at the calling
+              repo, so a fetched ref would be that repo's. If you cannot get the diff that
+              limit 3 needs either way, the outcome is `pass` or `reframe`.
           claude_args: |
             --model ${{ inputs.model }}
             --effort ${{ inputs.effort }}
