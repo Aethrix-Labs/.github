@@ -354,6 +354,7 @@ jobs:
                 three are the run's latest attempt. If it was re-run, earlier attempts are
                 `attempt-<n>.json`, `log-failed-attempt-<n>.txt` and `log-attempt-<n>.txt`:
                 read the attempt the card is about (`startedAt` against when it was posted).
+                A log can run to many MB: search or tail it, never read one whole.
               - `pulls/<number>/`: `pr.json` and `diff.patch`. This is the PR-diff rung, and
                 the diff limit 3 needs.
               A file is there only if it was fetched whole, and `errors.txt` beside it says why
