@@ -6,6 +6,8 @@ name: implementer failure guard and sleep guard (test)
 #      the hub. It runs the callable's OWN step text, lifted out of the file at run time (not a copy that
 #      could drift), against a mock hub (a local HTTP listener that records every POST). Cases:
 #        - agent step cancelled, no transcript  -> runner-lost (retry apt, do not split, WIP ref said);
+#        - the same after the job's whole timeout -> job-timeout (its own title and ask, no retry advice),
+#          unless a macOS host slept during the run; the WIP ref is looked up through the API;
 #        - the existing causes keep their precedence (pre-flight, unknown, max-turns, crash, the rebasing
 #          override), a cancelled step with a readable result object keeps that object's cause;
 #        - a Claude usage limit (429 or usage_limit_reached) -> usage-limit with its own title, ask and
@@ -84,7 +86,12 @@ jobs:
           extract "Ensure the hub heard back (tick-report guard)" > "$RUNNER_TEMP/guard.sh"
           extract "Keep this machine awake for the job (sleep guard)" > "$RUNNER_TEMP/sleep-start.sh"
           extract "Release the sleep guard" > "$RUNNER_TEMP/sleep-stop.sh"
-          for F in guard sleep-start sleep-stop; do
+          extract "Push a WIP checkpoint if the agent was cut off" > "$RUNNER_TEMP/salvage.sh"
+          # timeout-minutes cannot read `env`, so the two numbers are written twice. They must agree.
+          JOB="$(awk '/^  implementer:/ { j = 1 } j && /^    timeout-minutes:/ { print $2; exit }' "$CALLABLE" | tr -cd '0-9')"
+          ENVV="$(awk '/^      JOB_TIMEOUT_MINUTES:/ { print $2; exit }' "$CALLABLE" | tr -cd '0-9')"
+          [ -n "$JOB" ] && [ "$JOB" = "$ENVV" ] || { echo "::error::JOB_TIMEOUT_MINUTES ($ENVV) is not the job's timeout-minutes ($JOB)"; exit 1; }
+          for F in guard sleep-start sleep-stop salvage; do
             [ -s "$RUNNER_TEMP/$F.sh" ] || { echo "::error::could not find the $F step in $CALLABLE"; exit 1; }
             bash -n "$RUNNER_TEMP/$F.sh" || { echo "::error::$F step does not parse"; exit 1; }
             echo "lifted $F: $(wc -l < "$RUNNER_TEMP/$F.sh" | tr -d ' ') lines"
@@ -158,22 +165,38 @@ jobs:
           }
           phase() { printf '%s\n' "$1" > "$WS/.implementer-phase"; }
 
+          # A `gh api repos/.../git/ref/heads/<ref>` that answers from the bare origin, 404 in gh's own words.
+          mkdir -p "$T/shim-bin"
+          cat > "$T/shim-bin/gh" <<'SH'
+          #!/bin/sh
+          [ -n "${FAKE_GH_FAIL:-}" ] && { echo "gh: Server Error (HTTP 500)" >&2; exit 1; }
+          case "$1 $2" in
+            "api repos/"*"/git/ref/heads/"*)
+              git --git-dir="$FAKE_ORIGIN" show-ref --verify -q "refs/heads/${2#*/git/ref/heads/}" && exit 0
+              echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+          esac
+          exit 1
+          SH
+          chmod +x "$T/shim-bin/gh"
+
           # ---- Run the guard once: run_case <name> <phase breadcrumb or ""> [VAR=value ...] ----------------------
           # Each case gets a fresh workspace (a clone of the origin, so `git ls-remote origin` works) and a
           # fresh RUNNER_TEMP. The environment is only what the step's own `env:` block hands it, plus the
           # runner variables. SEED_OUTCOME / SEED_TRANSCRIPT, when set, are written into that RUNNER_TEMP
           # as the recorded-outcome file and the transcript at the action's default path.
-          SEED_OUTCOME=""; SEED_TRANSCRIPT=""
+          SEED_OUTCOME=""; SEED_TRANSCRIPT=""; SEED_START=""
           run_case() {
             CASE="$1"; PHASE_TEXT="$2"; shift 2
             WS="$T/$CASE/ws"; RT="$T/$CASE/rt"; LOG="$T/$CASE/log"
             rm -rf "$T/$CASE"; mkdir -p "$RT"
             [ -z "$SEED_OUTCOME" ] || printf '%s\n' "$SEED_OUTCOME" > "$RT/implementer-outcome.json"
             [ -z "$SEED_TRANSCRIPT" ] || printf '%s\n' "$SEED_TRANSCRIPT" > "$RT/claude-execution-output.json"
+            [ -z "$SEED_START" ] || printf '%s\n' "$SEED_START" > "$RT/fleet-job-start-epoch"
             git clone -q "$T/origin.git" "$WS" 2>/dev/null
             [ -z "$PHASE_TEXT" ] || printf '%s\n' "$PHASE_TEXT" > "$WS/.implementer-phase"
             : > "$T/hub/posts.jsonl"
-            ( cd "$WS" && env -i PATH="$PATH" HOME="$HOME" \
+            ( cd "$WS" && env -i PATH="$T/shim-bin:$PATH" HOME="$HOME" FAKE_ORIGIN="$T/origin.git" \
+                JOB_TIMEOUT_MINUTES=120 RUNNER_NAME=fleet-pc-3 \
                 GITHUB_WORKSPACE="$WS" RUNNER_TEMP="$RT" GITHUB_RUN_ID=9001 GITHUB_RUN_ATTEMPT=1 \
                 GITHUB_REPOSITORY=Aethrix-Labs/sobriety-tracker GITHUB_SERVER_URL=https://github.com \
                 GITHUB_OUTPUT="$T/$CASE/output" \
@@ -318,6 +341,34 @@ jobs:
           check "idle"     "$(cat "$LOG")" "ensure-report guard idle"
           [ ! -s "$T/hub/posts.jsonl" ] && echo "  ok: [reported] nothing posted" || { echo "::error::[reported] posted while idle"; FAIL=1; }
 
+          # === 6b. The job limit: a cancel after the whole timeout is a step that overran, not a lost runner ===
+          SEED_OUTCOME=""; SEED_TRANSCRIPT=""
+          SEED_START="$(( $(date +%s) - 7197 ))"
+          run_case timeout "adversary:M2.31" AGENT_OUTCOME=cancelled
+          Q="$(queue)"; K="$(tick)"
+          valid_json
+          check "cause"                       "$(cat "$LOG")" "cause=job-timeout"
+          check "title says the job limit"    "$(jq -r .title <<<"$Q")" "120-minute job limit"
+          check "ask: make the step fit"      "$(jq -r .ask <<<"$Q")" "Make the step fit the job limit"
+          check "reco: time budget"           "$(jq -r .recommendation <<<"$Q")" "overran its time budget"
+          check "reco: newer work is local"   "$(jq -r .recommendation <<<"$Q")" "anything newer is still on runner fleet-pc-3"
+          check "reco: WIP ref exists"        "$(jq -r .recommendation <<<"$Q")" "implementer-wip/M2.31 EXISTS on origin"
+          refute "no retry advice"            "$Q" "retry is apt"
+          refute "no category stamped"        "$Q" '"category"'
+          check "tick outcome"                "$(jq -r .outcome <<<"$K")" "workflow-failed"
+          run_case timeout-no-wip "adversary:M2.32" AGENT_OUTCOME=cancelled
+          check "reco: where the work is"     "$(queue | jq -r .recommendation)" "still on runner fleet-pc-3"
+          run_case timeout-api-down "adversary:M2.31" AGENT_OUTCOME=cancelled FAKE_GH_FAIL=1
+          check "reco: says it could not look" "$(queue | jq -r .recommendation)" "the GitHub API read failed"
+          run_case timeout-rebasing "rebasing:BL-12" AGENT_OUTCOME=cancelled
+          check "a real rebase breadcrumb gets the rebase advice" "$(queue | jq -r .recommendation)" "Died while rebasing"
+          check "and says it hit the limit"   "$(queue | jq -r .recommendation)" "has to finish inside it"
+          SEED_START="$(( $(date +%s) - 3600 ))"
+          run_case early-cancel "adversary:M2.31" AGENT_OUTCOME=cancelled
+          check "an hour in is runner-lost"   "$(cat "$LOG")" "cause=runner-lost"
+          refute "timeout no longer offered"  "$(queue | jq -r '.attempts[0]')" "job timeout end a step"
+          SEED_START=""
+
           # === 7. Wake-time evidence on a (shimmed) Mac, both ways ============================================
           NOW="$(date +%s)"
           # the start epoch lives in RUNNER_TEMP, which run_case creates: so pass it through a hook file
@@ -329,7 +380,8 @@ jobs:
             printf 'building:M2.31\n' > "$WS/.implementer-phase"
             printf '%s\n' "$start" > "$RT/fleet-job-start-epoch"
             : > "$T/hub/posts.jsonl"
-            ( cd "$WS" && env -i PATH="$T/shim-darwin:$PATH" HOME="$HOME" FAKE_WAKE="$wake" \
+            ( cd "$WS" && env -i PATH="$T/shim-darwin:$T/shim-bin:$PATH" HOME="$HOME" FAKE_WAKE="$wake" \
+                FAKE_ORIGIN="$T/origin.git" JOB_TIMEOUT_MINUTES=120 \
                 GITHUB_WORKSPACE="$WS" RUNNER_TEMP="$RT" GITHUB_RUN_ID=9001 GITHUB_RUN_ATTEMPT=1 \
                 GITHUB_REPOSITORY=Aethrix-Labs/sobriety-tracker GITHUB_SERVER_URL=https://github.com \
                 QUEUE_SERVICE_ROLE_KEY=made-up AUTONOMOUS_TICK_TOKEN=made-up \
@@ -342,6 +394,10 @@ jobs:
           Q="$(queue)"; valid_json
           check "cause"                 "$(cat "$LOG")" "cause=runner-lost"
           check "suspended evidence"    "$(jq -r '.attempts[0]' <<<"$Q")" "woke from sleep 23 minute(s) after this job started"
+          mac_case mac-slept-past-limit "$((NOW - 9000))" "$((NOW - 60))"   # a long sleep is not a timeout
+          check "slept past the limit is runner-lost" "$(cat "$LOG")" "cause=runner-lost"
+          mac_case mac-timeout "$((NOW - 7210))" "$((NOW - 20000))"
+          check "no sleep, full age is job-timeout"   "$(cat "$LOG")" "cause=job-timeout"
           mac_case mac-no-wake "$NOW" "$((NOW - 3600))"   # last wake an hour BEFORE the job
           Q="$(queue)"; valid_json
           check "no-wake evidence"      "$(jq -r '.attempts[0]' <<<"$Q")" "no wake from sleep since this job started"
@@ -527,6 +583,12 @@ jobs:
           echo "$OUT"
           [ "$RC" = 0 ] && ok "no caffeinate: exits 0" || bad "no caffeinate: exited $RC"
           echo "$OUT" | grep -q 'sleep guard not needed here' && ok "no caffeinate: says so" || bad "no caffeinate: no notice"
-          [ -z "$(ls -A "$T/rt")" ] && ok "no caffeinate: left nothing behind" || bad "no caffeinate: wrote files"
+          [ "$(ls -A "$T/rt")" = "fleet-job-start-epoch" ] && ok "no caffeinate: records only the job start" || bad "no caffeinate: expected only the start epoch, got: $(ls -A "$T/rt")"
+          run_step "$T/without" "$RUNNER_TEMP/sleep-stop.sh" > /dev/null 2>&1
+          [ -z "$(ls -A "$T/rt")" ] && ok "no caffeinate: release removes it" || bad "no caffeinate: release left files"
+
+          # --- the end-of-run checkpoint step never fails a run whose .fleet-ci predates the script ------------
+          OUT="$(run_step "$PATH" "$RUNNER_TEMP/salvage.sh" 2>&1)"; RC=$?
+          [ "$RC" = 0 ] && echo "$OUT" | grep -q 'no end-of-run checkpoint' && ok "missing script warns and passes" || bad "salvage without the script: rc=$RC $OUT"
 
           exit "$FAIL"
