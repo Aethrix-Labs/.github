@@ -87,9 +87,14 @@ jobs:
     # See ~/products/docs/SELF_HOSTED_RUNNER.md.
     runs-on: [self-hosted, "${{ inputs.runner_label }}"]
     # STANDARDS §28.6. Observed max 60m on either runner (a 181-turn max-turns death;
-    # 180 turns ~= 50-60m). 120 = 2x.
+    # 180 turns ~= 50-60m). 120 = 2x. A step that runs a long suite can still reach it: a run
+    # of 2026-12-05 spent 72 minutes in two e2e passes and was cancelled in review.
     timeout-minutes: 120
     env:
+      # The same number as timeout-minutes above, which cannot read `env`. The agent's job clock
+      # (job-checkpoint.sh remaining) and the ensure-report guard's job-timeout test read it;
+      # implementer-guard-test.yml fails when the two differ. The hub hard-codes it too (STANDARDS §9).
+      JOB_TIMEOUT_MINUTES: "120"
       # One source for the turn cap: the agent step's --max-turns and the ensure-report guard's
       # "did it run out of turns?" test both read it, so they cannot drift apart.
       AGENT_MAX_TURNS: "180"
@@ -122,6 +127,11 @@ jobs:
           # Nothing below may fail the job. The shell has -e on by default; turn it off.
           set +e
 
+          # Job start, written before the caffeinate test so every host has it. The agent's job clock reads
+          # it, and the ensure-report guard uses it to tell a timeout from a lost runner and, on macOS, to
+          # compare it with the host's last wake time.
+          date +%s > "$RUNNER_TEMP/fleet-job-start-epoch" 2>/dev/null
+
           if ! command -v caffeinate >/dev/null 2>&1; then
             echo "::notice::implementer-callable: no caffeinate on this runner ($(uname -s 2>/dev/null)); sleep guard not needed here"
             exit 0
@@ -139,10 +149,6 @@ jobs:
             esac
             rm -f "$PID_FILE"
           fi
-
-          # Job start, for the ensure-report guard: it compares this with the host's last wake time to say
-          # whether the machine was suspended during the run.
-          date +%s > "$RUNNER_TEMP/fleet-job-start-epoch" 2>/dev/null
 
           # 120-minute job timeout (7200s) plus margin.
           nohup caffeinate -ims -t 7800 > /dev/null 2>&1 < /dev/null &
@@ -1022,6 +1028,8 @@ jobs:
           # is the CLI's behavior, not something the action's source settles. Set it here so it does not
           # depend on that. It is the runner's own value, not a secret.
           RUNNER_TEMP: ${{ runner.temp }}
+          # The job limit, for `job-checkpoint.sh remaining` (implementer "Job clock").
+          FLEET_JOB_TIMEOUT_MINUTES: ${{ env.JOB_TIMEOUT_MINUTES }}
           # The CI Stop hook (ci-hooks) refuses the agent's first stop while this file is missing. Live
           # mode only: a shadow run reports for itself and writes no outcome file.
           FLEET_CI_OUTCOME_FILE: ${{ steps.preflight.outputs.mode == 'live' && format('{0}/implementer-outcome.json', runner.temp) || '' }}
@@ -1057,6 +1065,31 @@ jobs:
             --setting-sources project,local
             ${{ steps.ci-hooks.outputs.args }}
 
+      - name: Push a WIP checkpoint if the agent was cut off
+        # A run cancelled at the job limit (or killed by max-turns, a crash or the usage limit) never
+        # reaches its own snapshot, and its checkout is cleaned by the runner's next job. A run of
+        # 2026-12-05 was cancelled with nothing on origin; the work was recovered by hand.
+        # `job-checkpoint.sh salvage` pushes the tree to implementer-wip/<id>, and does nothing when the
+        # agent recorded an outcome, was rebasing, or changed nothing.
+        #
+        # First after the agent step: on a timeout, GitHub gives the remaining `always()` steps only a few
+        # minutes, and this is the one that cannot be redone later. Before the ensure-report guard, which
+        # reports whether the branch exists. Uses the job's own token, which lives as long as the job; the
+        # agent's installation token is long dead by then. Never a gate.
+        if: always() && steps.agent.outcome != 'skipped'
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        env:
+          FLEET_WIP_TOKEN: ${{ github.token }}
+        run: |
+          SCRIPT=".fleet-ci/ci/implementer/job-checkpoint.sh"
+          if [ ! -f "$SCRIPT" ]; then
+            echo "::warning::implementer-callable: $SCRIPT is not in .fleet-ci (fleet-skills vending has not landed); no end-of-run checkpoint"
+            exit 0
+          fi
+          bash "$SCRIPT" salvage
+
       - name: Send the implementer's run-completed and tick-report (report.mjs send)
         id: report
         # skill-suite-health item 8, live mode only. The agent records one outcome and stops; this sends
@@ -1066,7 +1099,7 @@ jobs:
         # script always exits 0, and a delivered tick-report drops `.tick-report-sent`, which that guard
         # keys off. In shadow mode the agent still reports for itself.
         #
-        # Directly after the agent step so its `.agent-activity` lines are in the file before the
+        # Ahead of the breadcrumb step so its `.agent-activity` lines are in the file before the
         # breadcrumb step prints it.
         if: always() && steps.preflight.outputs.mode == 'live'
         continue-on-error: true
@@ -1249,11 +1282,13 @@ jobs:
           #   clean-exit  subtype success, is_error false, turns well under the cap
           #   pre-flight  the agent step failed and no transcript exists: the action died in its own setup,
           #               before the agent started
-          #   runner-lost the agent step was CANCELLED and no result object could be read: the runner lost
-          #               contact with GitHub (typically a suspended host), or the run was cancelled by hand
-          #               or hit the job timeout. Internal to this guard: the hub reads no cause field, only
-          #               the free text below, and no `category` is stamped for it (`pre-flight` is the
-          #               one the hub acts on, with an auto-retry; `usage-limit` is stamped, not yet read)
+          #   job-timeout the agent step was CANCELLED, no result object could be read, and the job had run
+          #               for its whole timeout: the step overran its time budget
+          #   runner-lost the same, before the timeout: the runner lost contact with GitHub (typically a
+          #               suspended host) or the run was cancelled by hand. Both causes are internal to this
+          #               guard: the hub reads no cause field, only the free text below, and no `category` is
+          #               stamped for them (`pre-flight` is the one the hub acts on, with an auto-retry;
+          #               `usage-limit` is stamped, not yet read)
           #   unknown     a transcript exists but jq is unavailable or a field would not parse, or nothing
           #               above matched
           # Four more are for runs that ended before any agent started: two from the live pre-flight step,
@@ -1386,57 +1421,76 @@ jobs:
             PF_ATTEMPT="claude-code-action failed before the agent started: it wrote no transcript, so no agent session ran. Its own error line could not be read from inside the job (check-run annotations and the job log are only populated once the job completes), so it is not quoted here; it is in the log of the agent step.${PF_BOT}"
             PF_RECO="Read the first lines of the agent step's log in the run for the action's error. If it says 'non-human actor' or allowed_bots, the run was started by a bot: re-dispatch it as a person (the hub's Plan / Retry runs under GITHUB_MERGE_TOKEN as sgibson53, which passes). Any other pre-flight error is an action setup problem, not a budget or agent failure: fix what the log names, then re-dispatch."
           fi
-          # Runner lost: the agent step was cancelled and no result object could be read, so the agent never
-          # said how it stopped. A cancelled step on a self-hosted runner is the signature of the job being
-          # dropped from under it (sobriety-tracker run 44120902444, 2026-11-17: "The self-hosted runner lost
-          # communication with the server", the host suspended mid-run). It sits AFTER the cases above and
-          # only takes what would otherwise be `unknown`: a readable result object keeps its own cause, and
-          # `pre-flight` needs outcome `failure`, so the two cannot both match.
-          #
-          # A manual cancel and the 120-minute job timeout also end a step as `cancelled`. They cannot be
-          # told apart from here by outcome alone, so the text names them, and on macOS the host's last wake
-          # time is the evidence that separates them: a wake after this job started means the machine slept
-          # during the run. The agent's own duration is not available for this (it lives in the result
-          # object this case does not have), which is why wake time is used instead. Evidence only: it adds
-          # a sentence and never changes the cause.
-          RL_WAKE_NOTE=""; RL_WIP_NOTE=""
+          # Cancelled with no result object: the agent never said how it stopped. Two causes end a step
+          # that way on their own, and the job's age separates them.
+          #   job-timeout  the job had run for its timeout (less two minutes for the start epoch being
+          #                written a few seconds into the job). Seen 2026-12-05:
+          #                "The job has exceeded the maximum execution time of 2h0m0s", filed as
+          #                runner-lost with "retry is apt", which would have timed out again.
+          #   runner-lost  younger than that, or the age is unreadable (sobriety-tracker run 44120902444,
+          #                2026-11-17: "The self-hosted runner lost communication with the server", the host
+          #                suspended mid-run).
+          # A suspended host's wall clock also passes the limit, so on macOS a wake after this job started
+          # keeps the cause runner-lost. This sits AFTER the cases above and only takes what would otherwise
+          # be `unknown`: a readable result object keeps its own cause, and `pre-flight` needs outcome
+          # `failure`, so they cannot both match. A manual cancel inside the last two minutes reads as a
+          # timeout.
+          RL_WAKE_NOTE=""; RL_WIP_NOTE=""; RL_AGE_MIN=""
           if [ "$CAUSE" = "unknown" ] && [ "${AGENT_OUTCOME:-}" = "cancelled" ]; then
             CAUSE="runner-lost"
+            RL_START=""; RL_SLEPT=""
             START_FILE="${RUNNER_TEMP:-/tmp}/fleet-job-start-epoch"
-            if [ "$(uname -s 2>/dev/null)" = "Darwin" ] && [ -s "$START_FILE" ]; then
+            if [ -s "$START_FILE" ]; then
               RL_START="$(tr -cd '0-9' < "$START_FILE" | head -c 12)"
+            fi
+            if [ "$(uname -s 2>/dev/null)" = "Darwin" ] && [ -n "$RL_START" ]; then
               # `{ sec = 1731859566, usec = 421318 } Sun Nov 17 ...`. Anchored to the leading brace: an
               # unanchored `.*sec = ` is greedy and lands on the `sec` inside `usec`.
               RL_WAKE="$(sysctl -n kern.waketime 2>/dev/null | sed -n 's/^{ *sec = \([0-9][0-9]*\),.*/\1/p' | head -n 1)"
-              case "$RL_START$RL_WAKE" in
+              case "$RL_WAKE" in
                 *[!0-9]*|"") ;;
                 *)
-                  if [ -n "$RL_START" ] && [ -n "$RL_WAKE" ]; then
-                    if [ "$RL_WAKE" -gt "$RL_START" ]; then
-                      RL_WAKE_NOTE=" The host reports it last woke from sleep $(( (RL_WAKE - RL_START) / 60 )) minute(s) after this job started, so the machine was suspended during the run."
-                    else
-                      RL_WAKE_NOTE=" The host reports no wake from sleep since this job started, so a suspended host is NOT supported by the evidence here: a manual cancel or the job timeout is more likely."
-                    fi
+                  if [ "$RL_WAKE" -gt "$RL_START" ]; then
+                    RL_SLEPT=1
+                    RL_WAKE_NOTE=" The host reports it last woke from sleep $(( (RL_WAKE - RL_START) / 60 )) minute(s) after this job started, so the machine was suspended during the run."
+                  else
+                    RL_WAKE_NOTE=" The host reports no wake from sleep since this job started, so a suspended host is NOT supported by the evidence here."
                   fi ;;
               esac
             fi
-            # The agent pushes its finished work to implementer-wip/<step id> at tests-green (the id is the
-            # half after the colon of the phase breadcrumb, the same one the run-metrics step reads). Say
-            # whether that ref exists: it is where the work is if the run was dropped after tests passed.
+            case "${JOB_TIMEOUT_MINUTES:-}" in ""|*[!0-9]*) JOB_TIMEOUT_MINUTES=120 ;; esac
+            if [ -n "$RL_START" ]; then
+              RL_AGE=$(( $(date +%s) - RL_START ))
+              RL_AGE_MIN=$(( RL_AGE / 60 ))
+              if [ -z "$RL_SLEPT" ] && [ "$RL_AGE" -ge $(( JOB_TIMEOUT_MINUTES * 60 - 120 )) ]; then
+                CAUSE="job-timeout"
+              fi
+            fi
+            # The checkpoint, from the agent or from the end-of-run step above, is at
+            # implementer-wip/<step id> (the id is the half after the colon of the phase breadcrumb, the
+            # same one the run-metrics step reads). Say whether that ref exists. Asked through the API with
+            # this step's GH_TOKEN: `git ls-remote origin` cannot work here, because the checkout's
+            # credential is removed before the agent and .git/config is restored to that state after it, so
+            # it failed on every private repo.
             RL_ITEM="${LAST_PHASE#*:}"
             case "$LAST_PHASE" in *:*) ;; *) RL_ITEM="" ;; esac
-            if printf '%s' "$RL_ITEM" | grep -Eq '^(M[0-9]+\.[0-9]+[a-z]?|BL-[0-9]+)$'; then
+            # Interpolated into the JSON body: plain path characters only.
+            RL_HOST="$(printf '%s' "${RUNNER_NAME:-unknown}" | tr -cd 'A-Za-z0-9_.-' | head -c 64)"
+            RL_DIR="$(printf '%s' "${GITHUB_WORKSPACE:-.}" | tr -cd 'A-Za-z0-9_./-' | head -c 200)"
+            RL_LOCAL="on runner ${RL_HOST} in ${RL_DIR} until that runner's next job for this repo cleans it"
+            if printf '%s' "$RL_ITEM" | grep -Eq '^((M|MFB\.|AMD\.)[0-9]+\.[0-9]+[a-z]?|BL-[0-9]+)$'; then
               RL_REF="implementer-wip/${RL_ITEM}"
-              # `|| RL_RC=$?`: this step runs under `bash -e`, and ls-remote exits 2 when the ref is absent,
-              # which would end the guard before it posted anything.
+              # `|| RL_RC=$?`: this step runs under `bash -e`, and a missing ref exits non-zero.
               RL_RC=0
-              GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=20 \
-                git -C "${GITHUB_WORKSPACE:-.}" ls-remote --exit-code --heads origin "$RL_REF" > /dev/null 2>&1 || RL_RC=$?
-              case "$RL_RC" in
-                0) RL_WIP_NOTE=" The WIP checkpoint branch ${RL_REF} EXISTS on origin: the work reached tests-green before the run was cut off, so it should be there to resume from." ;;
-                2) RL_WIP_NOTE=" The WIP checkpoint branch ${RL_REF} was not found on origin: the run was cut off before its first checkpoint, so there is no work to recover." ;;
-                *) RL_WIP_NOTE=" Could not check whether the WIP checkpoint branch ${RL_REF} exists (git ls-remote failed): look for it before retrying." ;;
-              esac
+              RL_ERR="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${RL_REF}" 2>&1 >/dev/null)" || RL_RC=$?
+              if [ "$RL_RC" -eq 0 ]; then
+                # An existing ref proves a checkpoint, not that it is this run's latest.
+                RL_WIP_NOTE=" The WIP checkpoint branch ${RL_REF} EXISTS on origin; a re-dispatch resumes from it. Check its commit time, since it may be older than the work: anything newer is still ${RL_LOCAL}."
+              elif printf '%s' "$RL_ERR" | grep -q 'HTTP 404'; then
+                RL_WIP_NOTE=" The WIP checkpoint branch ${RL_REF} was not found on origin. Any uncommitted work is still ${RL_LOCAL}."
+              else
+                RL_WIP_NOTE=" Could not check whether the WIP checkpoint branch ${RL_REF} exists (the GitHub API read failed): look for it before retrying."
+              fi
             else
               RL_WIP_NOTE=" The agent had not recorded a step id (phase '${LAST_PHASE}'), so the WIP checkpoint branch implementer-wip/<step id> could not be checked: look for one before retrying."
             fi
@@ -1541,9 +1595,21 @@ jobs:
             preflight-crashed)
               ATTEMPT="The preflight crashed before the agent: the live pre-flight step wrote no result, so no agent was started."
               RECO="Read the pre-flight step's log in the run for the error (a script error, a missing tool on the runner, or the step's 5-minute bound). No agent ran, so do not split the step. Retry once the cause is clear; if it recurs, reverting the fleet change that vends report.mjs returns runs to shadow mode." ;;
+            job-timeout)
+              TITLE="[$SLUG] implementer ran past the ${JOB_TIMEOUT_MINUTES}-minute job limit on ${IMPLEMENTER_TARGET_REF:-unknown target}"
+              ASK="Make the step fit the job limit (split it, or narrow its slowest gate) before dispatching it again."
+              ATTEMPT="The job ran for ${RL_AGE_MIN} minutes, reached its ${JOB_TIMEOUT_MINUTES}-minute limit, and GitHub cancelled the agent step before the skill's own exit path: no queue entry or tick-report was sent."
+              RECO="Died at phase '${LAST_PHASE}'. The step overran its time budget. A plain re-run does the same work against the same limit, so first find what took the time (usually a full e2e suite, or one run twice) and split the step or gate it on the spec files it touches (templates/planning/INSTRUCTIONS.md, Wall-clock minutes).${RL_WIP_NOTE}" ;;
             runner-lost)
-              ATTEMPT="The agent step was cancelled and wrote no readable result object, so there is no account of how it stopped: no queue entry or tick-report was sent. A cancelled agent step on a self-hosted runner usually means the runner lost contact with GitHub (the job's annotation reads 'The self-hosted runner lost communication with the server') because the host went to sleep. A manual cancel and the job timeout end a step the same way.${RL_WAKE_NOTE}"
-              RECO="Died at phase '${LAST_PHASE}'. Infrastructure failure, not a budget or agent failure: the runner lost contact or was suspended mid-run, so retry is apt. Do not split the step; the run never got far enough to say it was too big.${RL_WIP_NOTE} If the run was cancelled by hand or hit the 120-minute job timeout instead, decide from that and ignore the retry advice. If it recurs on the same runner host, the host is still sleeping: sudo pmset -a sleep 0." ;;
+              if [ -n "$RL_AGE_MIN" ]; then
+                RL_OTHER="A manual cancel ends a step the same way."
+                RL_UNLESS="If the run was cancelled by hand, decide from that and ignore the retry advice."
+              else
+                RL_OTHER="A manual cancel and the job timeout end a step the same way."
+                RL_UNLESS="If the run was cancelled by hand or hit the ${JOB_TIMEOUT_MINUTES:-120}-minute job timeout instead, decide from that and ignore the retry advice."
+              fi
+              ATTEMPT="The agent step was cancelled and wrote no readable result object, so there is no account of how it stopped: no queue entry or tick-report was sent. A cancelled agent step on a self-hosted runner usually means the runner lost contact with GitHub (the job's annotation reads 'The self-hosted runner lost communication with the server') because the host went to sleep. ${RL_OTHER}${RL_WAKE_NOTE}"
+              RECO="Died at phase '${LAST_PHASE}'. Infrastructure failure, not a budget or agent failure: the runner lost contact or was suspended mid-run, so retry is apt. Do not split the step; the run never got far enough to say it was too big.${RL_WIP_NOTE} ${RL_UNLESS} If it recurs on the same runner host, the host is still sleeping: sudo pmset -a sleep 0." ;;
             *)
               ATTEMPT="The agent ended without sending a tick-report or queue entry; cause unknown (the agent step's result object could not be read from this job)."
               RECO="Cause unknown - read the run log (and the transcript artifact, if one is attached) before choosing between retry and splitting the step. The last phase reached was '${LAST_PHASE}'." ;;
@@ -1552,10 +1618,15 @@ jobs:
           # so the split-the-step and plain-retry advice above is wrong whatever the cause: the work
           # is already on the PR. The background-wait case keeps its own advice (the fix is the skill),
           # and so does a recorded outcome (the agent did not die).
-          if [ "$LAST_PHASE" = "rebasing" ] && [ -z "$BG_WAIT" ] && [ -z "$REC_OUTCOME" ]; then
+          # The breadcrumb is `rebasing:<work-item-id>` (implementer REDISPATCH.md).
+          case "$LAST_PHASE" in rebasing|rebasing:*) REBASING=1 ;; *) REBASING="" ;; esac
+          if [ -n "$REBASING" ] && [ -z "$BG_WAIT" ] && [ -z "$REC_OUTCOME" ]; then
             RECO="Died while rebasing an existing PR after a hub send-back. Do not split the step - the work is already on the PR. Check whether the rebased branch was pushed (the PR's head and its comments) before retrying."
             if [ "$CAUSE" = "usage-limit" ]; then
               RECO="${RECO} The Claude usage limit stopped this run, so wait for it to reset first."
+            fi
+            if [ "$CAUSE" = "job-timeout" ]; then
+              RECO="${RECO} It ran into the job's time limit, so a retry has to finish inside it."
             fi
           fi
           ATTEMPT="${ATTEMPT} Last phase reached: ${LAST_PHASE}. Run: ${RUN_URL}${RUN_ID_NOTE}${TRANSCRIPT_NOTE}"
