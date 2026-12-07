@@ -977,14 +977,25 @@ jobs:
           [ "$failed" -eq 0 ] || exit 1
           echo "checkout's git credential is removed from the workspace and .fleet-ci (verified)"
 
+      # The gate after the agent step reads these two to tell whether an agent started. A self-hosted
+      # runner does not reliably empty RUNNER_TEMP between jobs (claude-code-action's modes/agent says
+      # so), so what an earlier job left is removed first.
+      - name: Clear the action's files from an earlier job
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/claude-prompts" "$RUNNER_TEMP/claude-execution-output.json"
+
       - name: Run implementer agent
         id: agent
+        # So a failure before the agent starts can be tried once more below. "Fail the job if the agent
+        # step failed" puts the job's failure back.
+        continue-on-error: true
         # A live pre-flight that stopped the run (proceed=false) or crashed (proceed empty) starts no
         # agent. In shadow mode this is always true. With no status function in it, `success()` still
         # applies, as it did before this condition existed.
         if: steps.preflight.outputs.mode != 'live' || steps.preflight.outputs.proceed == 'true'
         uses: anthropics/claude-code-action@v1
-        env:
+        # `env` and `with` are anchored: the second attempt below is the same step.
+        env: &agent-env
           # Used by the implementer's queue packets + activity records and the
           # commit skill's queue emission path (per STANDARDS §14
           # multi-storage credentials). Same secret security-review uses.
@@ -1033,7 +1044,7 @@ jobs:
           # The CI Stop hook (ci-hooks) refuses the agent's first stop while this file is missing. Live
           # mode only: a shadow run reports for itself and writes no outcome file.
           FLEET_CI_OUTCOME_FILE: ${{ steps.preflight.outputs.mode == 'live' && format('{0}/implementer-outcome.json', runner.temp) || '' }}
-        with:
+        with: &agent-with
           # Set by the pre-install step above; empty means it fell back and the action installs itself.
           path_to_claude_code_executable: ${{ steps.claude-cli.outputs.path }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -1064,6 +1075,45 @@ jobs:
             --allowedTools Read,Bash,Write,Edit,Glob,Grep
             --setting-sources project,local
             ${{ steps.ci-hooks.outputs.args }}
+
+      - name: Decide whether the agent step may be tried again
+        # claude-code-action fetches its OIDC token once and reuses it for all three of its token-exchange
+        # attempts, so one exchange request that hangs leaves the other two a token the exchange refuses
+        # ("Invalid OIDC token"). Seen 2026-12-06/07: puzzle-pop run 47719363839 and moneycomb run
+        # 47723385485, each hung over six minutes and then failed. Running the step again fetches a new
+        # token. The action writes the agent's prompt file after sign-in and its actor checks and before
+        # it starts the agent, so no prompt file means no agent ran. Whatever cannot be shown here leaves
+        # `retry` unset: a second agent after one that did work is worse than a queue card.
+        id: agent-gate
+        if: steps.agent.outcome == 'failure'
+        shell: bash
+        env:
+          AGENT_EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: |
+          keep() { echo "::notice::implementer-callable: no second attempt: $1"; exit 0; }
+          # @v1 moves, so confirm this copy of the action still writes the prompt where it is looked for.
+          SRC="$RUNNER_WORKSPACE/../_actions/anthropics/claude-code-action/v1/src/modes/agent/index.ts"
+          { grep -qF '/claude-prompts' "$SRC" && grep -qF '/claude-prompt.txt' "$SRC"; } 2>/dev/null \
+            || keep "could not confirm where this version of the action writes its prompt ($SRC)"
+          [ ! -e "$RUNNER_TEMP/claude-prompts/claude-prompt.txt" ] \
+            || keep "the action wrote the agent's prompt, so an agent may have run"
+          if [ -n "${AGENT_EXECUTION_FILE:-}" ] || [ -e "$RUNNER_TEMP/claude-execution-output.json" ]; then
+            keep "the agent left a transcript"
+          fi
+          echo "retry=true" >> "$GITHUB_OUTPUT"
+          echo "::warning::implementer-callable: claude-code-action failed before the agent started; running the agent step once more"
+
+      - name: Run implementer agent (second attempt)
+        id: agent-retry
+        if: steps.agent-gate.outputs.retry == 'true'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@v1
+        env: *agent-env
+        with: *agent-with
+
+      - name: Fail the job if the agent step failed
+        if: steps.agent.outcome == 'failure' && steps.agent-retry.outcome != 'success'
+        run: exit 1
 
       - name: Push a WIP checkpoint if the agent was cut off
         # A run cancelled at the job limit (or killed by max-turns, a crash or the usage limit) never
@@ -1208,10 +1258,11 @@ jobs:
           GH_TOKEN: ${{ github.token }} # merge reconcile below
           # The action's transcript (a JSON array of SDK messages; the last `result` message carries
           # subtype / is_error / num_turns). Empty when the action died before writing it.
-          AGENT_EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
-          # The agent step's outcome and who started the run, for the pre-flight cause (the action
-          # refuses bot actors).
-          AGENT_OUTCOME: ${{ steps.agent.outcome }}
+          AGENT_EXECUTION_FILE: ${{ steps.agent.outputs.execution_file || steps.agent-retry.outputs.execution_file }}
+          # The agent step's outcome (the second attempt's, when there was one) and who started the run,
+          # for the pre-flight cause (the action refuses bot actors).
+          AGENT_OUTCOME: ${{ steps.agent-retry.outcome != 'skipped' && steps.agent-retry.outcome || steps.agent.outcome }}
+          AGENT_RETRIED: ${{ steps.agent-gate.outputs.retry }}
           RUN_ACTOR: ${{ github.actor }}
           RUN_ACTOR_TYPE: ${{ github.event.sender.type }}
           # What the pre-flight step said, for the two causes where no agent was ever started.
@@ -1418,8 +1469,10 @@ jobs:
             if [ "${RUN_ACTOR_TYPE:-}" = "Bot" ]; then
               PF_BOT=" This run was started by the bot actor ${PF_ACTOR:-unknown}, and claude-code-action refuses bot actors unless allowed_bots is set; if the agent step's log says 'Workflow initiated by non-human actor', that is the cause."
             fi
-            PF_ATTEMPT="claude-code-action failed before the agent started: it wrote no transcript, so no agent session ran. Its own error line could not be read from inside the job (check-run annotations and the job log are only populated once the job completes), so it is not quoted here; it is in the log of the agent step.${PF_BOT}"
-            PF_RECO="Read the first lines of the agent step's log in the run for the action's error. If it says 'non-human actor' or allowed_bots, the run was started by a bot: re-dispatch it as a person (the hub's Plan / Retry runs under GITHUB_MERGE_TOKEN as sgibson53, which passes). Any other pre-flight error is an action setup problem, not a budget or agent failure: fix what the log names, then re-dispatch."
+            PF_TWICE=""
+            [ "${AGENT_RETRIED:-}" != "true" ] || PF_TWICE=" This job already tried the agent step twice."
+            PF_ATTEMPT="claude-code-action failed before the agent started: it wrote no transcript, so no agent session ran. Its own error line could not be read from inside the job (check-run annotations and the job log are only populated once the job completes), so it is not quoted here; it is in the log of the agent step.${PF_TWICE}${PF_BOT}"
+            PF_RECO="Read the first lines of the agent step's log in the run for the action's error. If it says 'non-human actor' or allowed_bots, the run was started by a bot: re-dispatch it as a person (the hub's Plan / Retry runs under GITHUB_MERGE_TOKEN as sgibson53, which passes). A time-out or 'Invalid OIDC token' there is the runner's network: re-dispatch. Any other pre-flight error is an action setup problem, not a budget or agent failure: fix what the log names, then re-dispatch."
           fi
           # Cancelled with no result object: the agent never said how it stopped. Two causes end a step
           # that way on their own, and the job's age separates them.
@@ -1761,7 +1814,7 @@ jobs:
           # The two chosen values, verbatim: an alias (sonnet) or an exact id. Not the resolution.
           RECORD_MODEL_AS_CHOSEN: ${{ inputs.model }}
           RECORD_EFFORT: ${{ inputs.effort }}
-          AGENT_EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+          AGENT_EXECUTION_FILE: ${{ steps.agent.outputs.execution_file || steps.agent-retry.outputs.execution_file }}
         run: |
           # Nothing below may fail the run. -e is on by default for this shell; turn it off so a
           # failed jq/curl reaches its own warning instead of ending the step silently.
