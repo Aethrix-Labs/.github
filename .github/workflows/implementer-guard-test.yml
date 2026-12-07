@@ -1,6 +1,6 @@
 name: implementer failure guard and sleep guard (test)
 
-# Check of two pieces of implementer-callable.yml, without waiting for a real run to die:
+# Check of three pieces of implementer-callable.yml, without waiting for a real run to die:
 #
 #   A. The "Ensure the hub heard back (tick-report guard)" step: which cause it names, and what it posts to
 #      the hub. It runs the callable's OWN step text, lifted out of the file at run time (not a copy that
@@ -23,6 +23,9 @@ name: implementer failure guard and sleep guard (test)
 #   B. The "Keep this machine awake for the job (sleep guard)" and "Release the sleep guard" steps, with a
 #      shim for caffeinate: the guard outlives its step, is released by the last step, is a no-op where
 #      caffeinate is missing, and a stale one is reaped.
+#   C. The second attempt at the agent step: the gate (it allows a retry only when it can show no agent
+#      started) and the wiring around it (both attempts are the same step, the job still fails, and the
+#      later steps read whichever attempt ran).
 #
 # It needs no secrets and no private checkout: it runs on a GitHub-hosted runner and reads this public repo.
 # What it CANNOT show is that real caffeinate keeps a real Mac awake, or that kern.waketime reads as the shim
@@ -87,11 +90,12 @@ jobs:
           extract "Keep this machine awake for the job (sleep guard)" > "$RUNNER_TEMP/sleep-start.sh"
           extract "Release the sleep guard" > "$RUNNER_TEMP/sleep-stop.sh"
           extract "Push a WIP checkpoint if the agent was cut off" > "$RUNNER_TEMP/salvage.sh"
+          extract "Decide whether the agent step may be tried again" > "$RUNNER_TEMP/gate.sh"
           # timeout-minutes cannot read `env`, so the two numbers are written twice. They must agree.
           JOB="$(awk '/^  implementer:/ { j = 1 } j && /^    timeout-minutes:/ { print $2; exit }' "$CALLABLE" | tr -cd '0-9')"
           ENVV="$(awk '/^      JOB_TIMEOUT_MINUTES:/ { print $2; exit }' "$CALLABLE" | tr -cd '0-9')"
           [ -n "$JOB" ] && [ "$JOB" = "$ENVV" ] || { echo "::error::JOB_TIMEOUT_MINUTES ($ENVV) is not the job's timeout-minutes ($JOB)"; exit 1; }
-          for F in guard sleep-start sleep-stop salvage; do
+          for F in guard sleep-start sleep-stop salvage gate; do
             [ -s "$RUNNER_TEMP/$F.sh" ] || { echo "::error::could not find the $F step in $CALLABLE"; exit 1; }
             bash -n "$RUNNER_TEMP/$F.sh" || { echo "::error::$F step does not parse"; exit 1; }
             echo "lifted $F: $(wc -l < "$RUNNER_TEMP/$F.sh" | tr -d ' ') lines"
@@ -248,6 +252,13 @@ jobs:
           check "cause"               "$(cat "$LOG")" "cause=pre-flight"
           check "category pre-flight" "$(jq -r .category <<<"$Q")" "pre-flight"
           refute "not runner-lost"    "$(cat "$LOG")" "runner-lost"
+
+          refute "tried once: does not say twice" "$Q" "tried the agent step twice"
+          run_case preflight-twice "" AGENT_OUTCOME=failure AGENT_RETRIED=true
+          Q="$(queue)"; valid_json
+          check "cause"                  "$(cat "$LOG")" "cause=pre-flight"
+          check "says it tried twice"    "$(jq -r '.attempts[0]' <<<"$Q")" "already tried the agent step twice"
+          check "names the network case" "$(jq -r .recommendation <<<"$Q")" "'Invalid OIDC token' there is the runner's network"
 
           # unknown: outcome success and no transcript. Nothing above matches, so it stays unknown.
           run_case unknown "" AGENT_OUTCOME=success
@@ -592,3 +603,58 @@ jobs:
           [ "$RC" = 0 ] && echo "$OUT" | grep -q 'no end-of-run checkpoint' && ok "missing script warns and passes" || bad "salvage without the script: rc=$RC $OUT"
 
           exit "$FAIL"
+
+      - name: A second attempt is allowed only when no agent started
+        shell: bash
+        run: |
+          set +e # counts its own failures (FAIL), see the guard step above
+          set -u
+          T="$RUNNER_TEMP/gate-test"
+          FAIL=0
+          ACTION="_actions/anthropics/claude-code-action/v1/src/modes/agent"
+          # gate_case <name> <expected: true or empty> <setup command> [VAR=value ...]
+          gate_case() {
+            local name="$1" want="$2" setup="$3"; shift 3
+            rm -rf "$T"; mkdir -p "$T/work/repo" "$T/rt" "$T/work/$ACTION"
+            # The two lines of the action's source the gate looks for.
+            printf '%s\n' 'const promptDir = `${process.env.RUNNER_TEMP || "/tmp"}/claude-prompts`;' \
+              'await writeFile(`${promptDir}/claude-prompt.txt`, promptContent);' > "$T/work/$ACTION/index.ts"
+            ( cd "$T" && eval "$setup" )
+            : > "$T/output"
+            env -i PATH="$PATH" RUNNER_WORKSPACE="$T/work/repo" RUNNER_TEMP="$T/rt" GITHUB_OUTPUT="$T/output" "$@" \
+              bash --noprofile --norc -e -o pipefail "$RUNNER_TEMP/gate.sh" > "$T/log" 2>&1
+            local rc=$? got
+            got="$(sed -n 's/^retry=//p' "$T/output")"
+            if [ "$rc" = 0 ] && [ "$got" = "$want" ]; then echo "  ok: [$name] retry='$got'"
+            else echo "::error::[$name] exit $rc, retry='$got', expected '$want'"; cat "$T/log"; FAIL=1; fi
+          }
+          gate_case died-at-sign-in    true ":"
+          gate_case prompt-written     ""   "mkdir -p rt/claude-prompts && touch rt/claude-prompts/claude-prompt.txt"
+          gate_case transcript-on-disk ""   "touch rt/claude-execution-output.json"
+          gate_case transcript-output  ""   ":" AGENT_EXECUTION_FILE=/somewhere/out.json
+          gate_case prompt-path-moved  ""   "echo 'const promptDir = elsewhere;' > work/$ACTION/index.ts"
+          gate_case no-action-source   ""   "rm work/$ACTION/index.ts"
+          exit "$FAIL"
+
+      - name: The two attempts are one step, and the job still fails
+        shell: bash
+        run: |
+          python3 - callable-src/.github/workflows/implementer-callable.yml <<'PY'
+          import sys, yaml
+          steps = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["jobs"]["implementer"]["steps"]
+          by_id = {s["id"]: s for s in steps if "id" in s}
+          first, gate, retry = by_id["agent"], by_id["agent-gate"], by_id["agent-retry"]
+          for key in ("uses", "env", "with"):
+              assert first[key] == retry[key], f"the two attempts differ in {key!r}"
+          assert first["continue-on-error"] is True and retry["continue-on-error"] is True
+          assert gate["if"] == "steps.agent.outcome == 'failure'"
+          assert retry["if"] == "steps.agent-gate.outputs.retry == 'true'"
+          fail = next(s for s in steps if s.get("name") == "Fail the job if the agent step failed")
+          assert fail["if"] == "steps.agent.outcome == 'failure' && steps.agent-retry.outcome != 'success'"
+          assert fail["run"] == "exit 1"
+          assert steps.index(first) < steps.index(gate) < steps.index(retry) < steps.index(fail)
+          # Every later step that reads the transcript reads either attempt's.
+          readers = [s["env"]["AGENT_EXECUTION_FILE"] for s in steps[steps.index(fail):] if "AGENT_EXECUTION_FILE" in s.get("env", {})]
+          assert readers and all("steps.agent-retry.outputs.execution_file" in r for r in readers), readers
+          print("ok: wiring")
+          PY
