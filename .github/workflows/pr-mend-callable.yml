@@ -66,6 +66,9 @@ jobs:
       # One source for the turn cap: the agent step's --max-turns and the death step's
       # "did it run out of turns?" test both read it, so they cannot drift apart.
       AGENT_MAX_TURNS: "100"
+      # The agent step's own limit, shorter than the job's. A step that overruns fails, so the run goes
+      # red; a job that overruns ends `cancelled`. The 10 minutes left cover setup and reporting.
+      AGENT_TIMEOUT_MINUTES: "35"
     steps:
       - name: Check the PR number
         # It reaches `gh` and the agent's prompt, and `gh pr comment` also accepts a URL or a branch.
@@ -187,8 +190,6 @@ jobs:
           out_dir = temp / "pr-mend"
           shutil.rmtree(out_dir, ignore_errors=True)
           (out_dir / "logs").mkdir(parents=True)
-          # An outcome file left by an earlier job would turn a dead run green.
-          (temp / "pr-mend-outcome.json").unlink(missing_ok=True)
 
           fields = ("number", "url", "title", "body", "state", "draft", "head_ref", "head_sha",
                     "base_ref", "mergeable_state", "cross_repository", "files")
@@ -372,8 +373,19 @@ jobs:
           [ "$failed" -eq 0 ] || exit 1
           echo "checkout's git credential is removed from the workspace and .fleet-ci (verified)"
 
+      - name: Clear an earlier job's files and start the agent clock
+        # A self-hosted runner does not reliably empty RUNNER_TEMP between jobs (implementer-callable
+        # clears the same transcript). An old transcript would be classified and uploaded as this run's,
+        # and an old outcome file would turn a dead run green.
+        id: agent-clock
+        shell: bash
+        run: |
+          rm -f -- "$RUNNER_TEMP/claude-execution-output.json" "$RUNNER_TEMP/pr-mend-outcome.json"
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+
       - name: Run pr-mend agent
         id: agent
+        timeout-minutes: ${{ fromJSON(env.AGENT_TIMEOUT_MINUTES) }}
         uses: anthropics/claude-code-action@v1
         env:
           PM_PR_NUMBER: ${{ inputs.pr_number }}
@@ -453,6 +465,8 @@ jobs:
           # The agent step's outcome and who started the run, for the pre-flight cause (the action
           # refuses bot actors).
           AGENT_OUTCOME: ${{ steps.agent.outcome }}
+          # When the agent step began (epoch seconds), for the timeout cause.
+          AGENT_STARTED: ${{ steps.agent-clock.outputs.started }}
           RUN_ACTOR: ${{ github.actor }}
           RUN_ACTOR_TYPE: ${{ github.event.sender.type }}
           # Set when the agent recorded an outcome and the step failed afterwards.
@@ -471,8 +485,10 @@ jobs:
           LAST_PHASE="${LAST_PHASE:-unknown}"
           echo "::notice::pr-mend-callable: agent died at phase=${LAST_PHASE}"
 
-          # The classifier is lite-planner-callable's.
-          #   max-turns   subtype error_max_turns, or num_turns at/near the cap
+          # The classifier is lite-planner-callable's, plus `timeout`.
+          #   timeout     the agent step ran for its whole limit and left no result object. The runner reports
+          #               that as a plain failure, so only the clock tells it from a crash or a pre-flight death
+          #   max-turns  subtype error_max_turns, or num_turns at/near the cap
           #   usage-limit api_error_status 429, or api_error usage_limit_reached: the Claude usage limit stopped the
           #               run (is_error true, subtype success). 529 overloaded and other API errors stay `crash`
           #   crash       is_error true, a non-success subtype, or no result object in the transcript
@@ -480,7 +496,7 @@ jobs:
           #   pre-flight  the agent step failed and no transcript exists: the action died in its own setup,
           #               before the agent started
           #   unknown     a transcript exists but jq is unavailable or a field would not parse, or the step was
-          #               cancelled (the job limit, or by hand)
+          #               cancelled (by hand, or the job limit)
           EXEC_FILE="${AGENT_EXECUTION_FILE:-}"
           if [ -z "$EXEC_FILE" ]; then
             EXEC_FILE="${RUNNER_TEMP:-}/claude-execution-output.json"
@@ -531,8 +547,18 @@ jobs:
               fi
             fi
           fi
-          # A cancelled step leaves a transcript with no result object, which is not a crash.
-          if [ "${AGENT_OUTCOME:-}" = "cancelled" ] && [ "$R_KIND" != "result" ]; then
+          TIMED_OUT=""
+          case "${AGENT_STARTED:-}" in
+            ""|*[!0-9]*) ;;
+            *)
+              if [ $(( $(date +%s) - AGENT_STARTED )) -ge $(( AGENT_TIMEOUT_MINUTES * 60 )) ]; then
+                TIMED_OUT=1
+              fi ;;
+          esac
+          # A step stopped from outside leaves no result object, which is not a crash or a pre-flight death.
+          if [ -n "$TIMED_OUT" ] && [ "$R_KIND" != "result" ]; then
+            CAUSE="timeout"
+          elif [ "${AGENT_OUTCOME:-}" = "cancelled" ] && [ "$R_KIND" != "result" ]; then
             CAUSE="unknown"
           elif [ "$CAUSE" = "unknown" ] && [ "${AGENT_OUTCOME:-}" = "failure" ] && [ ! -f "$EXEC_FILE" ]; then
             CAUSE="pre-flight"
@@ -540,6 +566,8 @@ jobs:
           echo "::notice::pr-mend-callable: agent result cause=${CAUSE} subtype=${R_SUBTYPE:-?} is_error=${R_ERR:-?} turns=${R_TURNS:-?}/${CAP:-?} bg_started=${R_BG:-?} bg_completed=${R_DONE:-?} stop_reason=${R_STOP:-?} api_error_status=${R_API_STATUS:-?} api_error=${R_API_ERR:-?}"
 
           case "$CAUSE" in
+            timeout)
+              DETAIL="the agent ran past its ${AGENT_TIMEOUT_MINUTES}-minute limit: a command hung, or the fix is bigger than this agent is for." ;;
             max-turns)
               DETAIL="it used ${R_TURNS:-all} of ${CAP:-its} turns. The fix may be bigger than this agent is for." ;;
             usage-limit)
@@ -559,7 +587,7 @@ jobs:
               fi ;;
             *)
               if [ "${AGENT_OUTCOME:-}" = "cancelled" ]; then
-                DETAIL="the agent step was cancelled (the job's time limit, or by hand)."
+                DETAIL="the agent step was cancelled (by hand, or the job's time limit)."
               else
                 DETAIL="the agent's result could not be read. See the run log."
               fi ;;
