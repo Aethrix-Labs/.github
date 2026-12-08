@@ -38,6 +38,12 @@ name: shakedown (callable)
 # stranger's words and personal data, so these steps never print it, and a failed run files no queue
 # entry and uploads no transcript: the card reopens with the reason instead.
 #
+# CREDENTIALS (STANDARDS §39.6, §14; fleet DECISIONS.md 2026-12-07). Words from the public never go through
+# the subscription: a user-message pass authenticates with the org secret ANTHROPIC_API_KEY_USER_MESSAGE
+# and is given no CLAUDE_CODE_OAUTH_TOKEN. Without that secret the pre-flight fails the job and the card
+# gets the "no result" error; it never falls back to the token. Session and notes passes keep the token
+# (contributors are §39.6's exception). The callers pass the secret with `secrets: inherit`.
+#
 # Requires these bundles vended to fleet-skills `ci/`, reached at .fleet-ci/ci/<name>/:
 # shakedown and ci-commit (incl. PACKETS.md).
 
@@ -183,6 +189,8 @@ jobs:
           NOTES: ${{ inputs.notes }}
           USER_MESSAGE: ${{ inputs.user_message }}
           ROUTE: ${{ inputs.route }}
+          # Only whether the secret is there: this step never holds the key.
+          HAS_USER_MESSAGE_KEY: ${{ secrets.ANTHROPIC_API_KEY_USER_MESSAGE != '' }}
           GH_TOKEN: ${{ github.token }} # the open-PR reads below
         run: |
           if [ -n "$USER_MESSAGE" ]; then
@@ -204,6 +212,11 @@ jobs:
             # Debug logging can make claude-code-action print tool results, the message included.
             if [ "${RUNNER_DEBUG:-}" = "1" ]; then
               echo "::error::shakedown: a user-message pass does not run with debug logging on, which can print the message into the log. Turn it off and dispatch again."
+              exit 1
+            fi
+            # Fail closed (§39.6). The last step still runs and tells the card the pass wrote no result.
+            if [ "$HAS_USER_MESSAGE_KEY" != "true" ]; then
+              echo "::error::shakedown: the secret ANTHROPIC_API_KEY_USER_MESSAGE is empty, so the user-message pass cannot run. It never uses the subscription token (STANDARDS §39.6). Set the org secret, give this repo access to it, and file the message again."
               exit 1
             fi
             # Two passes would allocate the same BL- or RB- id. A failed read never reads as "no PR".
@@ -543,7 +556,10 @@ jobs:
         with:
           # Set by the pre-install step above; empty means it fell back and the action installs itself.
           path_to_claude_code_executable: ${{ steps.claude-cli.outputs.path }}
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # At most one of these is non-empty (§39.6): the service-account key on a user-message pass, the
+          # subscription token on every other. An unset key leaves both empty, never the token.
+          anthropic_api_key: ${{ inputs.user_message != '' && secrets.ANTHROPIC_API_KEY_USER_MESSAGE || '' }}
+          claude_code_oauth_token: ${{ inputs.user_message == '' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           # The caller's dispatch may run under the default GITHUB_TOKEN, making the workflow_dispatch
           # actor `github-actions` (type Bot), which claude-code-action refuses unless listed
           # (puzzle-pop M16, run 36913059179 — same cause as milestone-test-callable). Allow exactly
