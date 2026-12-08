@@ -1,0 +1,604 @@
+name: pr-mend (callable)
+
+# Small repairs to ONE open PR that cannot merge (fleet initiative `pr-mend`, DECISIONS.md
+# 2026-12-08). Seth presses "Fix with Claude" on a hub /prs row with conflicts or a failed check;
+# the hub workflow_dispatches the product's thin .github/workflows/pr-mend.yml, which `uses:` this.
+# The agent rebases the PR or fixes a small failing check, pushes to the PR branch and comments,
+# or stops with a comment. It never merges, never opens a PR and files NO queue entry, and the run
+# never calls the hub. The run's colour is what the /prs row shows: green for `fixed` and
+# `nothing-to-do`, red for `stopped` and for agent death.
+#
+# REACHED THROUGH A PER-PRODUCT THIN STUB, never dispatched on this repo (STANDARDS §29.3, §28.6).
+# This repo is public and the org runner group sets allows_public_repositories: false, so a job whose
+# repository context is this repo sits `queued` until GitHub expires it. That is why this file has
+# `workflow_call` and NO `workflow_dispatch`. Do not prove changes to this file by dispatching it here.
+#
+# The stub must grant every permission listed below (a called workflow cannot raise its caller's) and
+# pass `secrets: inherit` (FLEET_SKILLS_PAT, CLAUDE_CODE_OAUTH_TOKEN).
+#
+# Requires the pr-mend bundle vended to fleet-skills `ci/pr-mend/`, reached here at
+# .fleet-ci/ci/pr-mend/. Model: lite-planner-callable.yml.
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: "Number of the open PR to mend. One PR per run."
+        type: string
+        required: true
+      model:
+        description: "Claude model for the agent: an alias (sonnet|opus|haiku|fable) or an exact id. Chosen per run by the hub."
+        type: string
+        required: false
+        default: "claude-sonnet-5-5"
+      effort:
+        description: "Reasoning effort for the agent: low|medium|high|xhigh|max. Chosen per run by the hub."
+        type: string
+        required: false
+        default: "medium"
+      runner_label:
+        description: "Self-hosted runner label (STANDARDS §9 surface routing). 'fleet' = PC. Typecheck, lint and unit tests need no device, so 'fleet-mac' is only ever a spill-over choice."
+        type: string
+        required: false
+        default: "fleet"
+
+permissions:
+  contents: write       # push the rebase or fix to the PR branch
+  pull-requests: write  # comment on the PR
+  actions: read         # read the failed jobs' logs
+  checks: read          # read the check runs on the PR head and the base tip
+  id-token: write       # required by anthropics/claude-code-action@v1
+
+concurrency:
+  # Per PR: two runs must never push to the same branch at once; different PRs run in parallel.
+  group: pr-mend-${{ github.repository }}-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  pr-mend:
+    # Self-hosted runner, label set per dispatch (STANDARDS §9): 'fleet' (default) is the Fleet
+    # PC (WSL2); 'fleet-mac' only when the hub spills over. No `linux` label on purpose: the Mac
+    # has none, and only PC instances carry `fleet` (STANDARDS §28.1). See
+    # ~/products/docs/SELF_HOSTED_RUNNER.md.
+    runs-on: [self-hosted, "${{ inputs.runner_label }}"]
+    timeout-minutes: 45
+    env:
+      # One source for the turn cap: the agent step's --max-turns and the death step's
+      # "did it run out of turns?" test both read it, so they cannot drift apart.
+      AGENT_MAX_TURNS: "100"
+    steps:
+      - name: Check the PR number
+        # It reaches `gh` and the agent's prompt, and `gh pr comment` also accepts a URL or a branch.
+        shell: bash
+        env:
+          PM_PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          case "$PM_PR_NUMBER" in
+            ""|*[!0-9]*) echo "::error::pr-mend: pr_number must be digits only"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v7        # consumer repo, default branch; the agent switches to the PR branch
+        with:
+          fetch-depth: 0                 # a rebase needs the history
+
+      - uses: actions/checkout@v7        # fleet-skills (CI skills under ci/)
+        with:
+          repository: Aethrix-Labs/fleet-skills
+          path: .fleet-ci
+          ref: main
+          token: ${{ secrets.FLEET_SKILLS_PAT }}
+
+      - name: Set up gh CLI
+        run: gh --version
+
+      - name: Configure git for commits
+        run: |
+          git config user.name  "pr-mend[bot]"
+          git config user.email "pr-mend@aethrix-labs.local"
+
+      - name: Install Claude Code CLI (job-private HOME)
+        # Pre-installs the CLI under a job-private HOME so concurrent jobs do not collide in the
+        # shared ~/.claude/downloads (2026-10-09: 3 of 5 simultaneous dev-watchdog runs failed with
+        # `Checksum verification failed`). Why, and what the fallback is: implementer-callable.yml's
+        # step of the same name. Same script in every callable; change them together.
+        id: claude-cli
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          CLI_HOME="$RUNNER_TEMP/claude-cli-home"
+          PIN_SRC="$RUNNER_WORKSPACE/../_actions/anthropics/claude-code-action/v1/src/entrypoints/run.ts"
+          fall_back() {
+            echo "::warning::claude-cli pre-install skipped: $1. claude-code-action will install the CLI itself into the shared ~/.claude/downloads, where a concurrent job can make that fail with 'Checksum verification failed'."
+            exit 0
+          }
+          VERSION="$(sed -n 's/.*claudeCodeVersion = "\([0-9][0-9.]*\)".*/\1/p' "$PIN_SRC" 2>/dev/null | head -n 1)" || VERSION=""
+          [ -n "$VERSION" ] || fall_back "could not read the pinned CLI version from $PIN_SRC"
+          rm -rf "$CLI_HOME"
+          mkdir -p "$CLI_HOME" || fall_back "could not create $CLI_HOME"
+          for ATTEMPT in 1 2 3; do
+            env -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME -u CLAUDE_CONFIG_DIR HOME="$CLI_HOME" \
+              bash -c 'set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash -s -- "$1"' _ "$VERSION" && break
+            echo "claude-cli pre-install: attempt $ATTEMPT failed"
+            [ "$ATTEMPT" -lt 3 ] && sleep 5
+          done
+          BIN="$CLI_HOME/.local/bin/claude"
+          [ -x "$BIN" ] || fall_back "the installer left no executable at $BIN"
+          GOT="$(env HOME="$CLI_HOME" "$BIN" --version 2>/dev/null | head -n 1)" || true
+          case "$GOT" in
+            "$VERSION"*) ;;
+            *) fall_back "$BIN reports '$GOT', not the pinned $VERSION" ;;
+          esac
+          echo "path=$BIN" >> "$GITHUB_OUTPUT"
+          echo "claude-cli pre-install: $GOT at $BIN (installer HOME was $CLI_HOME)"
+
+      - name: CI agent settings (the CI hooks; no instruction files from above the checkout)
+        # Writes the one file every agent step in this job passes as --settings, beside its
+        # --setting-sources project,local (STANDARDS §19.7: CI never loads the interactive plugin).
+        # That flag drops the runner user's own settings, plugins and skills, but the CLI still walks
+        # UP from the checkout for CLAUDE.md and .claude/rules, and on a self-hosted runner the walk
+        # passes through that user's HOME. claudeMdExcludes stops it at the checkout. The hooks are
+        # the vended CI hooks (§19.7 rule 2): a missing or unreadable file drops them with a
+        # ::warning:: and never fails the job. Never use the action's `settings` input instead: the
+        # action saves that into the runner user's settings, where it outlives the job. Same step in
+        # every callable that runs claude-code-action: change them together.
+        id: ci-hooks
+        shell: python3 {0}
+        run: |
+          import json, os, pathlib
+
+          vended = pathlib.Path(".fleet-ci/ci/_fleet/ci-hooks/settings.json")
+          try:
+              settings = json.loads(vended.read_text(encoding="utf-8"))
+              if not isinstance(settings, dict):
+                  raise ValueError("not a JSON object")
+          except (OSError, ValueError) as e:
+              print(f"::warning::CI headless-rule hooks not loaded: {vended}: {e}")
+              settings = {}
+
+          settings["claudeMdExcludes"] = settings.get("claudeMdExcludes", []) + [
+              str(above / name)
+              for above in pathlib.Path(os.environ["GITHUB_WORKSPACE"]).parents
+              for name in ("CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md", ".claude/rules/**")
+          ]
+
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ci-agent-settings.json"
+          out.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f'args=--settings "{out}"\n')
+
+      - name: Gather PR context
+        # The facts the skill's "Inputs" section names, read once with the job's own token so the agent
+        # spends no turns on them: $RUNNER_TEMP/pr-mend/context.json and the failed-log tails beside it.
+        # A value that cannot be read is null (never an empty list, which would read as "no failures").
+        # The file is rewritten after each part, so a step cut off half way still leaves one. Never a gate.
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PM_PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          import json, os, pathlib, re, shutil, subprocess, time
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          number = os.environ["PM_PR_NUMBER"]
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          out_dir = temp / "pr-mend"
+          shutil.rmtree(out_dir, ignore_errors=True)
+          (out_dir / "logs").mkdir(parents=True)
+          # An outcome file left by an earlier job would turn a dead run green.
+          (temp / "pr-mend-outcome.json").unlink(missing_ok=True)
+
+          fields = ("number", "url", "title", "body", "state", "draft", "head_ref", "head_sha",
+                    "base_ref", "mergeable_state", "cross_repository", "files")
+          context = {"pr": dict.fromkeys(fields), "failed_checks": None, "base_failed_checks": None}
+          context["pr"]["number"] = int(number)
+
+          def save():
+              (out_dir / "context.json").write_text(json.dumps(context, indent=2), encoding="utf-8")
+
+          def warn(message):
+              print(f"::warning::pr-mend context: {message}", flush=True)
+
+          def gh(*args):
+              """stdout of one gh call, or None when it failed."""
+              try:
+                  done = subprocess.run(["gh", *args], capture_output=True, timeout=120)
+              except (OSError, subprocess.TimeoutExpired) as e:
+                  warn(f"gh {' '.join(args)}: {type(e).__name__}")
+                  return None
+              if done.returncode != 0:
+                  error = done.stderr.decode("utf-8", "replace").strip().splitlines()
+                  warn(f"gh {' '.join(args)}: {error[0] if error else done.returncode}")
+                  return None
+              return done.stdout.decode("utf-8", "replace")
+
+          def api(path):
+              try:
+                  return json.loads(gh("api", path))
+              except (TypeError, ValueError):
+                  return None
+
+          def api_all(path, each):
+              """Every item of a paginated list, or None when it could not be read."""
+              out = gh("api", "--paginate", path, "--jq", f"{each} | @json")
+              if out is None:
+                  return None
+              return [json.loads(line) for line in out.split("\n") if line.strip()]
+
+          def failed_runs(sha):
+              return api_all(f"repos/{repo}/commits/{sha}/check-runs?filter=latest&per_page=100",
+                             '.check_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out")'
+                             " | {name, details_url}")
+
+          def read_pr():
+              # GitHub computes mergeability lazily: the first read of a PR often says `unknown`.
+              data = None
+              for attempt in range(6):
+                  data = api(f"repos/{repo}/pulls/{number}") or data
+                  if data and (data.get("state") != "open" or data.get("mergeable_state") not in (None, "unknown")):
+                      break
+                  if attempt < 5:
+                      time.sleep(5)
+              if not data:
+                  warn("the PR could not be read")
+                  return
+              head, base = data.get("head") or {}, data.get("base") or {}
+              head_repo = (head.get("repo") or {}).get("full_name")
+              base_repo = (base.get("repo") or {}).get("full_name")
+              context["pr"].update(
+                  url=data.get("html_url"), title=data.get("title"), body=data.get("body"),
+                  state=data.get("state"), draft=data.get("draft"),
+                  head_ref=head.get("ref"), head_sha=head.get("sha"), base_ref=base.get("ref"),
+                  mergeable_state=data.get("mergeable_state"),
+                  # A null head repo is a deleted fork.
+                  cross_repository=head_repo != base_repo if base_repo else None,
+              )
+
+          def read_files():
+              context["pr"]["files"] = api_all(f"repos/{repo}/pulls/{number}/files?per_page=100", ".[] | .filename")
+
+          def log_tail(job_id):
+              # Per job, not per run: a run-wide tail can push one failed job's error out with another's.
+              # --log-failed prints nothing for a timed-out job and refuses a run still in progress.
+              text = gh("run", "view", "--repo", repo, "--job", job_id, "--log-failed")
+              if not (text or "").strip():
+                  text = gh("api", f"repos/{repo}/actions/jobs/{job_id}/logs")
+              if not (text or "").strip():
+                  return None
+              return "\n".join(line[:2000] for line in text.rstrip("\n").split("\n")[-300:]) + "\n"
+
+          def read_failed_checks():
+              sha = context["pr"]["head_sha"]
+              runs = failed_runs(sha) if sha else None
+              if runs is None:
+                  return
+              checks = context["failed_checks"] = [
+                  {"name": r.get("name"), "workflow": None, "details_url": r.get("details_url"), "log_file": None}
+                  for r in runs]
+              save()
+              workflows = {}
+              for i, check in enumerate(checks):
+                  # Only an Actions check run has a run and a job behind it.
+                  found = re.search(rf"/{re.escape(repo)}/actions/runs/(\d+)/job/(\d+)", check["details_url"] or "")
+                  if not found:
+                      continue
+                  run_id, job_id = found.groups()
+                  if run_id not in workflows:
+                      workflows[run_id] = (api(f"repos/{repo}/actions/runs/{run_id}") or {}).get("name")
+                  check["workflow"] = workflows[run_id]
+                  tail = log_tail(job_id)
+                  if tail:
+                      path = out_dir / "logs" / f"{i}.log"
+                      path.write_text(tail, encoding="utf-8")
+                      check["log_file"] = str(path)
+                  save()
+
+          def read_base_failed_checks():
+              base_ref = context["pr"]["base_ref"]
+              tip = ((api(f"repos/{repo}/git/ref/heads/{base_ref}") or {}).get("object") or {}).get("sha") if base_ref else None
+              runs = failed_runs(tip) if tip else None
+              if runs is not None:
+                  context["base_failed_checks"] = sorted({r["name"] for r in runs if r.get("name")})
+
+          save()
+          # The base tip before the head's logs: it is cheap, and the skill's first decision needs it.
+          for part in (read_pr, read_files, read_base_failed_checks, read_failed_checks):
+              try:
+                  part()
+              except Exception as e:
+                  warn(f"{part.__name__}: {type(e).__name__}: {e}")
+              save()
+
+          pr, failed = context["pr"], context["failed_checks"]
+          print(f"PR #{number}: state={pr['state']} draft={pr['draft']} mergeable_state={pr['mergeable_state']} "
+                f"failed_checks={None if failed is None else len(failed)} "
+                f"base_failed_checks={context['base_failed_checks']}")
+
+      # checkout v7 keeps its token behind includeIf.gitdir, which claude-code-action@v1's cleanup does not follow,
+      # so git would send checkout's token instead of the action's App token, and the agent could keep using it.
+      # Remove this step once claude-code-action follows includeIf:
+      # https://github.com/anthropics/claude-code-action/issues/1721
+      - name: Remove checkout's git credential before the agent
+        shell: bash
+        run: |
+          failed=0
+          for dir in "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.fleet-ci"; do
+            config="$dir/.git/config"
+            # Without its own config, `git -C` would answer for the parent repo and the check would prove nothing.
+            if [ ! -f "$config" ]; then
+              echo "::error::strip checkout credential: $config is missing, so this checkout cannot be verified"
+              failed=1
+              continue
+            fi
+
+            # checkout v7: includeIf.gitdir:<dir>.path points to $RUNNER_TEMP/git-credentials-<uuid>.config
+            while IFS= read -r -d '' entry; do
+              key="${entry%%$'\n'*}"
+              file="${entry#*$'\n'}"
+              case "${file##*[/\\]}" in
+                git-credentials-*.config) ;;
+                *) continue ;; # not checkout's: left in place for the check below to report
+              esac
+              # Exits 5 when an earlier pass already removed the key. The check below is what decides.
+              git config --file "$config" --unset-all "$key" 'git-credentials-[0-9a-f-]+\.config$' || true
+              rm -f -- "$file" || true # the container-path entries name a file that does not exist on this host
+              if [ -e "$file" ]; then
+                echo "::error::strip checkout credential: could not delete the credentials file that $key points to"
+                failed=1
+              fi
+            done < <(git config --file "$config" --null --get-regexp '^includeif\.gitdir:.*\.path$' || true)
+
+            # checkout v4 layout: the header sits in .git/config itself
+            while IFS= read -r key; do
+              git config --file "$config" --unset-all "$key" || true
+            done < <(git config --file "$config" --name-only --get-regexp '^http\..*\.extraheader$' || true)
+
+            # Verify across every scope git reads here. --name-only: a header's value is a token and must not be logged.
+            # git config exits 1 for no match, 0 when something is left, and anything else means the check did not run.
+            rc=0
+            left="$(git -C "$dir" config --show-origin --name-only --get-regexp '^(includeif\..*\.path|http\..*\.extraheader)$')" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              while IFS= read -r line; do
+                echo "::error::strip checkout credential: still configured for $dir (origin, key): $line"
+              done <<< "$left"
+              failed=1
+            elif [ "$rc" -ne 1 ]; then
+              echo "::error::strip checkout credential: git config exited $rc for $dir, so the check did not run"
+              failed=1
+            fi
+          done
+          [ "$failed" -eq 0 ] || exit 1
+          echo "checkout's git credential is removed from the workspace and .fleet-ci (verified)"
+
+      - name: Run pr-mend agent
+        id: agent
+        uses: anthropics/claude-code-action@v1
+        env:
+          PM_PR_NUMBER: ${{ inputs.pr_number }}
+          PM_CONTEXT_DIR: ${{ runner.temp }}/pr-mend
+          # The CI Stop hook (ci-hooks) refuses the agent's first stop while this file is missing.
+          FLEET_CI_OUTCOME_FILE: ${{ runner.temp }}/pr-mend-outcome.json
+        with:
+          # Set by the pre-install step above; empty means it fell back and the action installs itself.
+          path_to_claude_code_executable: ${{ steps.claude-cli.outputs.path }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt: |
+            You are running as the **pr-mend agent** in CI.
+
+            Read `.fleet-ci/ci/pr-mend/SKILL.md` and follow it for PR #$PM_PR_NUMBER.
+          claude_args: |
+            --model ${{ inputs.model }}
+            --effort ${{ inputs.effort }}
+            --max-turns ${{ env.AGENT_MAX_TURNS }}
+            --allowedTools Read,Bash,Write,Edit,Glob,Grep
+            --setting-sources project,local
+            ${{ steps.ci-hooks.outputs.args }}
+
+      - name: Report the outcome
+        # The skill's step 7 file decides the run's colour. No file, or one that does not parse, is agent
+        # death: without this a session that ended early would leave a green run.
+        id: report
+        if: always() && steps.agent.outcome != 'skipped'
+        shell: python3 {0}
+        env:
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
+        run: |
+          import json, os, pathlib, sys
+
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "pr-mend-outcome.json"
+          outcome, summary = None, ""
+          try:
+              data = json.loads(path.read_text(encoding="utf-8-sig"))
+              if data["outcome"] not in ("fixed", "nothing-to-do", "stopped"):
+                  raise ValueError("unknown outcome")
+              outcome = data["outcome"]
+              # One line: it also goes into a ::error:: workflow command.
+              summary = " ".join(str(data.get("summary") or "").split())[:500]
+          except FileNotFoundError:
+              summary = "Agent death: the run recorded no outcome."
+          except (OSError, ValueError, KeyError, TypeError):
+              summary = "Agent death: the outcome file could not be parsed."
+
+          lines = ["## pr-mend", "", f"- **outcome:** `{outcome or 'none'}`", f"- **summary:** {summary or '(none given)'}"]
+          if os.environ["AGENT_OUTCOME"] != "success":
+              lines.append(f"- **agent step:** {os.environ['AGENT_OUTCOME']}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+
+          if outcome:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"recorded=true\noutcome={outcome}\n")
+          if outcome in ("fixed", "nothing-to-do"):
+              sys.exit(0)
+          message = f"pr-mend stopped: {summary}" if outcome else summary
+          print("::error::" + message.replace("%", "%25"))
+          sys.exit(1)
+
+      - name: Comment on the PR on agent death
+        # The agent step did not succeed, or it recorded no outcome: it may never have reached its own
+        # comment, so say on the PR that it stopped. One comment, with the job's own token. No queue
+        # entry and no hub call. The cause is read off the agent's result object, not assumed.
+        id: death
+        if: always() && steps.agent.outcome != 'skipped' && (steps.agent.outcome != 'success' || steps.report.outputs.recorded != 'true')
+        timeout-minutes: 3
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PM_PR_NUMBER: ${{ inputs.pr_number }}
+          # The action's transcript (a JSON array of SDK messages; the last `result` message carries
+          # subtype / is_error / num_turns). Empty when the action died before writing it.
+          AGENT_EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+          # The agent step's outcome and who started the run, for the pre-flight cause (the action
+          # refuses bot actors).
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
+          RUN_ACTOR: ${{ github.actor }}
+          RUN_ACTOR_TYPE: ${{ github.event.sender.type }}
+          # Set when the agent recorded an outcome and the step failed afterwards.
+          RECORDED_OUTCOME: ${{ steps.report.outputs.outcome }}
+        run: |
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          # Phase breadcrumb: the agent overwrites this one line at the start of each step
+          # (pr-mend SKILL.md "Phase breadcrumb": reading | rebasing | fixing | verifying | pushing).
+          # It is agent-written text going into a PR comment, so keep it to plain characters.
+          PHASE_FILE="${GITHUB_WORKSPACE:-.}/.pr-mend-phase"
+          LAST_PHASE=""
+          if [ -f "$PHASE_FILE" ]; then
+            LAST_PHASE="$(tr -cd 'A-Za-z0-9_-' < "$PHASE_FILE" | head -c 40)"
+          fi
+          LAST_PHASE="${LAST_PHASE:-unknown}"
+          echo "::notice::pr-mend-callable: agent died at phase=${LAST_PHASE}"
+
+          # The classifier is lite-planner-callable's.
+          #   max-turns   subtype error_max_turns, or num_turns at/near the cap
+          #   usage-limit api_error_status 429, or api_error usage_limit_reached: the Claude usage limit stopped the
+          #               run (is_error true, subtype success). 529 overloaded and other API errors stay `crash`
+          #   crash       is_error true, a non-success subtype, or no result object in the transcript
+          #   clean-exit  subtype success, is_error false, turns well under the cap
+          #   pre-flight  the agent step failed and no transcript exists: the action died in its own setup,
+          #               before the agent started
+          #   unknown     a transcript exists but jq is unavailable or a field would not parse, or the step was
+          #               cancelled (the job limit, or by hand)
+          EXEC_FILE="${AGENT_EXECUTION_FILE:-}"
+          if [ -z "$EXEC_FILE" ]; then
+            EXEC_FILE="${RUNNER_TEMP:-}/claude-execution-output.json"
+          fi
+          CAP="${AGENT_MAX_TURNS:-}"
+          case "$CAP" in ""|*[!0-9]*) CAP="" ;; esac
+          R_KIND=""; R_SUBTYPE=""; R_ERR=""; R_TURNS=""; R_BG=""; R_DONE=""; R_STOP=""; R_API_STATUS=""; R_API_ERR=""
+          if [ -f "$EXEC_FILE" ] && command -v jq >/dev/null 2>&1; then
+            R_LINE="$(jq -r -s '
+                [.[] | if type == "array" then .[] else . end | select(type == "object" and .type == "result")] | last
+                | if . == null then "none"
+                  else ["result", (.subtype | tostring), (.is_error | tostring), (.num_turns | tostring),
+                       ((.subagent_stats | objects | .started_in_background | numbers) // "" | tostring),
+                       ((.subagent_stats | objects | .completed | numbers) // "" | tostring),
+                       ((.stop_reason | strings) // ""),
+                       ((.api_error_status | numbers) // "" | tostring),
+                       ((.api_error | strings) // "")] | join("|")
+                  end' "$EXEC_FILE" 2>/dev/null || true)"
+            IFS='|' read -r R_KIND R_SUBTYPE R_ERR R_TURNS R_BG R_DONE R_STOP R_API_STATUS R_API_ERR <<< "$R_LINE" || true
+            # These land in the comment below: keep them to plain tokens.
+            R_SUBTYPE="$(printf '%s' "$R_SUBTYPE" | tr -cd 'A-Za-z0-9_-' | head -c 64)"
+            case "$R_ERR" in true|false) ;; *) R_ERR="" ;; esac
+            case "$R_TURNS" in ""|*[!0-9]*) R_TURNS="" ;; esac
+            # subagent_stats is absent on older transcripts: absent or unparseable is no evidence, never 0.
+            case "$R_BG" in ""|*[!0-9]*) R_BG="" ;; esac
+            case "$R_DONE" in ""|*[!0-9]*) R_DONE="" ;; esac
+            R_STOP="$(printf '%s' "$R_STOP" | tr -cd 'A-Za-z0-9_-' | head -c 32)"
+            case "$R_API_STATUS" in ""|*[!0-9]*) R_API_STATUS="" ;; esac
+            R_API_ERR="$(printf '%s' "$R_API_ERR" | tr -cd 'A-Za-z0-9_-' | head -c 64)"
+          fi
+          CAUSE="unknown"
+          BG_WAIT=""
+          if [ "$R_KIND" = "none" ]; then
+            CAUSE="crash"
+          elif [ "$R_KIND" = "result" ]; then
+            if [ "$R_SUBTYPE" = "error_max_turns" ] || { [ -n "$R_TURNS" ] && [ -n "$CAP" ] && [ "$R_TURNS" -ge $((CAP * 9 / 10)) ]; }; then
+              CAUSE="max-turns"
+            elif [ "$R_API_STATUS" = "429" ] || [ "$R_API_ERR" = "usage_limit_reached" ]; then
+              CAUSE="usage-limit"
+            elif [ "$R_ERR" = "true" ] || { [ -n "$R_SUBTYPE" ] && [ "$R_SUBTYPE" != "success" ]; }; then
+              CAUSE="crash"
+            elif [ "$R_SUBTYPE" = "success" ] && [ "$R_ERR" = "false" ] && [ -n "$R_TURNS" ] && [ -n "$CAP" ]; then
+              CAUSE="clean-exit"
+              # Sub-flag, not a fifth cause: the agent dispatched subagents in the background, none had
+              # completed, and it ended its turn waiting (STANDARDS 28.6). Needs both fields present.
+              if [ -n "$R_BG" ] && [ -n "$R_DONE" ] && [ "$R_BG" -ge 1 ] && [ "$R_DONE" -eq 0 ]; then
+                BG_WAIT=1
+              fi
+            fi
+          fi
+          # A cancelled step leaves a transcript with no result object, which is not a crash.
+          if [ "${AGENT_OUTCOME:-}" = "cancelled" ] && [ "$R_KIND" != "result" ]; then
+            CAUSE="unknown"
+          elif [ "$CAUSE" = "unknown" ] && [ "${AGENT_OUTCOME:-}" = "failure" ] && [ ! -f "$EXEC_FILE" ]; then
+            CAUSE="pre-flight"
+          fi
+          echo "::notice::pr-mend-callable: agent result cause=${CAUSE} subtype=${R_SUBTYPE:-?} is_error=${R_ERR:-?} turns=${R_TURNS:-?}/${CAP:-?} bg_started=${R_BG:-?} bg_completed=${R_DONE:-?} stop_reason=${R_STOP:-?} api_error_status=${R_API_STATUS:-?} api_error=${R_API_ERR:-?}"
+
+          case "$CAUSE" in
+            max-turns)
+              DETAIL="it used ${R_TURNS:-all} of ${CAP:-its} turns. The fix may be bigger than this agent is for." ;;
+            usage-limit)
+              DETAIL="the Claude usage limit stopped it. Nothing is wrong with the PR: try again after the limit resets." ;;
+            crash)
+              DETAIL="the agent ended in error (a crash or infra problem). Trying again is reasonable." ;;
+            clean-exit)
+              DETAIL="the agent ended normally without finishing its exit steps."
+              if [ -n "$BG_WAIT" ]; then
+                DETAIL="the agent ended its turn waiting for a background subagent, which a headless run never receives."
+              fi ;;
+            pre-flight)
+              DETAIL="claude-code-action failed before the agent started. Its error is in the log of the agent step."
+              if [ "${RUN_ACTOR_TYPE:-}" = "Bot" ]; then
+                PF_ACTOR="$(printf '%s' "${RUN_ACTOR:-}" | tr -cd 'A-Za-z0-9_.[]-' | head -c 64)"
+                DETAIL="${DETAIL} The run was started by the bot actor ${PF_ACTOR:-unknown}, which the action refuses unless allowed_bots is set."
+              fi ;;
+            *)
+              if [ "${AGENT_OUTCOME:-}" = "cancelled" ]; then
+                DETAIL="the agent step was cancelled (the job's time limit, or by hand)."
+              else
+                DETAIL="the agent's result could not be read. See the run log."
+              fi ;;
+          esac
+
+          TRANSCRIPT_NOTE=""
+          if [ -f "$EXEC_FILE" ]; then
+            TRANSCRIPT_NOTE=" The agent's transcript is the run's artifact \`pr-mend-transcript-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT:-1}\` (7 days)."
+            echo "transcript_path=$EXEC_FILE" >> "$GITHUB_OUTPUT"
+          fi
+
+          BRANCH_NOTE="The branch may be unchanged. Check its latest commit."
+          case "${RECORDED_OUTCOME:-}" in
+            fixed|nothing-to-do|stopped)
+              BRANCH_NOTE="It had recorded \`${RECORDED_OUTCOME}\` before the step failed, so look for its earlier comment. The branch may be unchanged: check its latest commit." ;;
+          esac
+
+          BODY="$(printf '%s\n' \
+            "**pr-mend** stopped without finishing." \
+            "" \
+            "- Cause: \`${CAUSE}\`: ${DETAIL}" \
+            "- Last phase: \`${LAST_PHASE}\`" \
+            "- Run: ${RUN_URL}" \
+            "" \
+            "${BRANCH_NOTE}${TRANSCRIPT_NOTE}")"
+          gh pr comment "$PM_PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$BODY" \
+            || echo "::warning::pr-mend-callable: could not post the PR comment"
+
+      - name: Upload the agent transcript (failure path only)
+        # The agent step runs with show_full_output: false, so the log carries the result object but
+        # not the agent's final message, and the transcript is deleted with the runner's temp dir.
+        # An artifact rather than show_full_output: true — that would print every tool result,
+        # secrets included, into a log anyone with read access can open. The step above sets
+        # `transcript_path` only when it ran, i.e. on agent death.
+        if: always() && steps.death.outputs.transcript_path != ''
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: pr-mend-transcript-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.death.outputs.transcript_path }}
+          if-no-files-found: warn
+          retention-days: 7
