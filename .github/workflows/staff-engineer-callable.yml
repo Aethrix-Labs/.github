@@ -30,6 +30,9 @@ name: staff-engineer (callable)
 # In the `product_repo` case the job token cannot read that repo's runs or PRs, so a step fetches
 # the ones the entry links BEFORE the agent starts, with FLEET_SKILLS_PAT (needs Contents,
 # Actions and Pull requests: read). The agent reads files; it is never handed that token.
+# Beside each run's logs the step also reduces the run's `e2e-weekly-*` artifact to `artifacts/`
+# (failing specs' error-context.md plus their traces' failed requests), as a fallback for a log
+# that cannot be read; the raw download is deleted and never reaches the agent.
 
 on:
   workflow_call:
@@ -211,6 +214,9 @@ jobs:
           # Portable to the Mac (bash 3.2, BSD tools). Prints ids and byte counts only, never content.
           rm -rf "$OUT"
           mkdir -p "$OUT"
+          # The raw artifact download (traces hold request headers and cookies) never outlives this step, even cut off.
+          trap 'rm -rf "$OUT"/runs/*/artifacts-raw' EXIT
+          trap 'exit 1' INT TERM
           ENTRY="$OUT/entry.json"
           HUB="${SE_HUB_URL:-${HUB_BASE_URL:-https://sethgibson.com}}"
           CODE="$(curl -s -m 30 -o "$ENTRY" -w '%{http_code}' \
@@ -238,6 +244,137 @@ jobs:
               echo "::warning::staff-engineer: could not fetch ${out#"$OUT"/}: $(head -n 1 "$out.err")"
             fi
             rm -f "$out.err"
+          }
+
+          # FALLBACK evidence, after the run log: the product's e2e-weekly-* artifact (a run's log can be
+          # unreadable while the failing spec's error-context.md and trace sit in its artifact: real-estate-manager
+          # BL-256). The raw download holds traces with request headers and cookies, so the agent is never handed
+          # it: it is reduced to "$2/artifacts/" (each failing spec's error-context.md, size-capped, and the
+          # failed requests of its trace as method, host and path, status: never headers, cookies, query strings
+          # or bodies) and deleted. Needs Actions: read on FLEET_SKILLS_PAT: a refusal lands in errors.txt, naming
+          # the HTTP status, and so does an expired artifact (14-day retention). Neither is a failure.
+          reduce_artifacts() { # $1 = run id, $2 = its evidence dir
+            local id="$1" d="$2" raw="$2/artifacts-raw" err="$2/artifacts.err" list live bytes
+            list="$(gh api "repos/$PRODUCT_REPO/actions/runs/$id/artifacts?per_page=100" --jq '.artifacts[] | select(.name | startswith("e2e-weekly-")) | "\(.name) \(.size_in_bytes) \(.expired)"' 2> "$err")" || {
+              echo "artifacts/: could not list the run's artifacts: $(head -n 1 "$err")" >> "$d/errors.txt"
+              echo "::warning::staff-engineer: could not list run $id's artifacts: $(head -n 1 "$err")"
+              rm -f "$err"; return 0
+            }
+            rm -f "$err"
+            if [ -z "$list" ]; then echo "artifacts/: the run has no e2e-weekly-* artifact" >> "$d/errors.txt"; return 0; fi
+            live="$(printf '%s\n' "$list" | awk '$3 == "false" { n++; b += $2 } END { print n + 0, b + 0 }')"
+            bytes="${live#* }"; live="${live%% *}"
+            if [ "$live" -eq 0 ]; then echo "artifacts/: every e2e-weekly-* artifact on the run has expired (14-day retention)" >> "$d/errors.txt"; return 0; fi
+            if [ "$bytes" -gt 104857600 ]; then echo "artifacts/: e2e-weekly-* artifacts are $bytes bytes, over the 100 MiB cap; not downloaded" >> "$d/errors.txt"; return 0; fi
+            rm -rf "$raw"; mkdir -p "$raw"
+            if ! gh run download "$id" --repo "$PRODUCT_REPO" --pattern 'e2e-weekly-*' -D "$raw" > /dev/null 2> "$err"; then
+              echo "artifacts/: could not download the run's artifacts: $(head -n 1 "$err")" >> "$d/errors.txt"
+              echo "::warning::staff-engineer: could not download run $id's artifacts: $(head -n 1 "$err")"
+              rm -rf "$raw" "$err"; return 0
+            fi
+            echo "downloaded run $id's e2e-weekly artifact(s): $live, $bytes bytes compressed (raw; reduced next, then deleted)"
+            rm -f "$err"
+            if python3 -I - "$raw" "$d/artifacts" > "$d/artifacts.out" 2> "$err" <<'PY'
+          import json, os, re, sys, zipfile
+          from urllib.parse import urlsplit
+
+          raw, dest = sys.argv[1], sys.argv[2]
+          CTX_CAP = 16384              # bytes of one error-context.md kept
+          SPEC_CAP = 40                # failing specs kept
+          REQ_CAP = 25                 # distinct failed requests listed per spec
+          NET_CAP = 64 * 1024 * 1024   # bytes read from one network log
+
+          def req_path(url):
+              u = urlsplit(url)
+              if u.scheme not in ("http", "https", "ws", "wss"):
+                  return None
+              segs = ["<redacted>" if (re.search("secret", s, re.I) or len(s) > 80) else s for s in u.path.split("/")]
+              return ((u.hostname or "") + "/".join(segs))[:200]   # never the query, userinfo, headers, cookies or bodies
+
+          def failed_requests(trace):
+              seen, total = {}, 0
+              with zipfile.ZipFile(trace) as z:
+                  for n in sorted(z.namelist()):
+                      if not n.endswith(".network"):
+                          continue
+                      with z.open(n) as f:
+                          body = f.read(NET_CAP).decode("utf-8", "replace")
+                      for line in body.splitlines():
+                          try:
+                              e = json.loads(line)
+                              if e.get("type") != "resource-snapshot":
+                                  continue
+                              s = e["snapshot"]
+                              status = int(s["response"]["status"])
+                              method, path = str(s["request"]["method"]).upper(), req_path(s["request"]["url"])
+                          except (ValueError, KeyError, TypeError):
+                              continue
+                          if path is None:
+                              continue
+                          total += 1
+                          if status >= 400 or status <= 0:
+                              key = (method, path, status)
+                              seen[key] = seen.get(key, 0) + 1
+              return seen, total
+
+          specs = []
+          for root, dirs, files in os.walk(raw):
+              dirs.sort()
+              p = os.path.join(root, "error-context.md")
+              if "error-context.md" in files and not os.path.islink(p):
+                  specs.append(root)
+
+          os.makedirs(dest)
+          used, report, kept = set(), [], 0
+          for root in specs[:SPEC_CAP]:
+              name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(root))[:120] or "spec"
+              while name in used:
+                  name += "_"
+              used.add(name)
+              with open(os.path.join(root, "error-context.md"), "rb") as f:
+                  text = f.read(CTX_CAP + 1)
+              size = os.path.getsize(os.path.join(root, "error-context.md"))
+              if len(text) > CTX_CAP:
+                  text = text[:CTX_CAP] + ("\n[truncated: first %d of %d bytes]\n" % (CTX_CAP, size)).encode()
+              os.makedirs(os.path.join(dest, name))
+              out = os.path.join(dest, name, "error-context.md")
+              with open(out, "wb") as f:
+                  f.write(text)
+              print("artifacts/%s/error-context.md (%d bytes)" % (name, len(text)))
+              kept += 1
+
+              trace = os.path.join(root, "trace.zip")
+              if not os.path.isfile(trace) or os.path.islink(trace):
+                  report.append("# %s: no trace.zip" % name)
+                  continue
+              try:
+                  seen, total = failed_requests(trace)
+              except (OSError, ValueError, zipfile.BadZipFile) as e:
+                  report.append("# %s: trace.zip unreadable (%s)" % (name, type(e).__name__))
+                  continue
+              report.append("# %s: %d failed of %d requests" % (name, sum(seen.values()), total))
+              for (method, path, status), n in list(seen.items())[:REQ_CAP]:
+                  report.append("%s %s %d%s" % (method, path, status, " x%d" % n if n > 1 else ""))
+              if len(seen) > REQ_CAP:
+                  report.append("(+%d more distinct failed requests)" % (len(seen) - REQ_CAP))
+
+          if len(specs) > SPEC_CAP:
+              report.append("# %d more failing specs not kept" % (len(specs) - SPEC_CAP))
+          if report:
+              text = ("\n".join(report) + "\n").encode()
+              with open(os.path.join(dest, "failed-requests.txt"), "wb") as f:
+                  f.write(text)
+              print("artifacts/failed-requests.txt (%d bytes)" % len(text))
+          if not kept:
+              sys.exit(3)   # a download with no error-context.md in it: nothing worth handing over
+          PY
+            then sed "s|^|runs/$id/|" "$d/artifacts.out"
+            else
+              rm -rf "$d/artifacts"
+              echo "artifacts/: downloaded, but no failing spec's error-context.md could be extracted: $(head -n 1 "$err")" >> "$d/errors.txt"
+              echo "::warning::staff-engineer: run $id's artifacts held no usable error-context.md"
+            fi
+            rm -rf "$raw" "$err" "$d/artifacts.out"
           }
 
           # A card is often filed while its run is still going, and logs exist only once the run
@@ -271,6 +408,14 @@ jobs:
             fi
             fetch "$D/log-failed.txt" gh run view "$ID" --repo "$PRODUCT_REPO" --log-failed
             fetch "$D/log.txt" gh run view "$ID" --repo "$PRODUCT_REPO" --log
+            reduce_artifacts "$ID" "$D"
+            # Which source the failure evidence came from, so the agent can weigh it. log-failed.txt is tried first.
+            if [ -s "$D/log-failed.txt" ] && [ -d "$D/artifacts" ]; then SOURCE="log-failed.txt (the run log), with artifacts/ beside it"
+            elif [ -s "$D/log-failed.txt" ]; then SOURCE="log-failed.txt (the run log) only; artifacts/ not obtained"
+            elif [ -d "$D/artifacts" ]; then SOURCE="artifacts/ only (the fallback); log-failed.txt not obtained"
+            else SOURCE="none: neither log-failed.txt nor artifacts/ obtained"; fi
+            echo "source: $SOURCE" >> "$D/errors.txt"
+            echo "run $ID evidence source: $SOURCE"
           done
           for NUM in $(linked pull); do
             D="$OUT/pulls/$NUM"; mkdir -p "$D"
@@ -355,6 +500,15 @@ jobs:
                 `attempt-<n>.json`, `log-failed-attempt-<n>.txt` and `log-attempt-<n>.txt`:
                 read the attempt the card is about (`startedAt` against when it was posted).
                 A log can run to many MB: search or tail it, never read one whole.
+              - `runs/<run id>/artifacts/`, only for a run that uploaded an `e2e-weekly-*`
+                artifact: one folder per failing spec holding its `error-context.md` (the
+                error, the call log and the test source, cut at 16 KiB), and
+                `failed-requests.txt`, the requests that spec's trace saw fail (method, host
+                and path, status; no headers, cookies or bodies). Read it beside the run log:
+                a request failing with 403 or 5xx is a cause the log never shows, and when the
+                log is missing it is what there is. It adds no rung to `evidence_used`: list
+                `run-log` only for a log you read. `errors.txt`'s `source:` line says which of
+                the two you have.
               - `pulls/<number>/`: `pr.json` and `diff.patch`. This is the PR-diff rung, and
                 the diff limit 3 needs.
               A file is there only if it was fetched whole, and `errors.txt` beside it says why
