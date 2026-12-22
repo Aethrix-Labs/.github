@@ -423,7 +423,7 @@ jobs:
           # Exact id, not an alias (DECISIONS 2026-10-13): no hub is in this workflow's trigger path
           # (a PR event), so the YAML names the model that ran. It matches what /settings resolves to.
           claude_args: |
-            --model claude-sonnet-5-5
+            --model claude-sonnet-5-6
             --effort medium
             --max-turns 25
             --allowedTools Read,Bash,Write
