@@ -1,0 +1,375 @@
+name: user-message transcript (test)
+
+# Does a user-message shakedown pass leave a copy of the message in the runner user's ~/.claude
+# (STANDARDS §37.5)? The message here is made up. THIS LOG IS PUBLIC when dispatched from this repo, so
+# never point the test at a real one.
+#
+# Two agent sessions per runner, both reading a message file shaped like the pass's, in the main
+# session, through a foreground subagent, and into a Bash output large enough to spill to tool-results/:
+#   CONTROL  the two variables empty, which is what session and notes passes get. It must leave the
+#            marker in the transcript, the subagent transcript and a tool result, or the search is not
+#            proven able to find anything.
+#   FIXED    the two variables as a user-message pass gets them.
+# Then the cleanup step's script, read out of shakedown-callable.yml so it is the one that ships, runs
+# against each. Each job ends in one line, also written to the step summary:
+#
+#   user-message-transcript on <label> (<runner>): PASS | FAIL | INCONCLUSIVE — (a) …; (b) …; …
+#
+# PASS needs all five:
+#   (a) CONTROL saves the message in all three places (the variables off).
+#   (b) FIXED leaves the marker in no file under ~/.claude.
+#   (c) Auto memory is on in CONTROL and off in FIXED.
+#   (d) The cleanup script removes everything CONTROL saved for its session, and warns.
+#   (e) On FIXED it removes what is left for the session and does not warn. It gets no session_id here,
+#       as after a failed run, so it reads the id from the execution file.
+#
+# Dispatched from this repo's Actions tab it runs on ubuntu-latest only (a public repo's jobs never
+# reach a self-hosted runner: see ci-isolation-test.yml). For the PC runners, call it from a PRIVATE repo:
+#
+#   on: { workflow_dispatch: {} }
+#   permissions: { contents: read }
+#   jobs:
+#     test:
+#       uses: Aethrix-Labs/.github/.github/workflows/user-message-transcript-test.yml@main
+#       secrets: inherit
+
+on:
+  workflow_call:
+    inputs:
+      runners:
+        description: "JSON array of runs-on arrays, one job each."
+        type: string
+        required: false
+        default: '[["ubuntu-latest"],["self-hosted","fleet"]]'
+      ref:
+        description: "The ref of Aethrix-Labs/.github whose shakedown-callable.yml is under test."
+        type: string
+        required: false
+        default: "main"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  transcript:
+    name: user-message-transcript on ${{ join(matrix.runs_on, ' ') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # `inputs.runners` is empty only on a dispatch from this repo.
+        runs_on: ${{ fromJSON(inputs.runners || '[["ubuntu-latest"]]') }}
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 25
+    steps:
+      # The action configures git in the workspace, so give it a checkout like every callable does.
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7 # the callable under test, from this repo whoever calls
+        with:
+          repository: Aethrix-Labs/.github
+          path: .under-test
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Install Claude Code CLI (job-private HOME)
+        # The same script as in every callable that runs claude-code-action (see the comment on it in
+        # implementer-callable.yml), so the test runs the CLI the way the callables do.
+        id: claude-cli
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          CLI_HOME="$RUNNER_TEMP/claude-cli-home"
+          PIN_SRC="$RUNNER_WORKSPACE/../_actions/anthropics/claude-code-action/v1/src/entrypoints/run.ts"
+          fall_back() {
+            echo "::warning::claude-cli pre-install skipped: $1. claude-code-action will install the CLI itself into the shared ~/.claude/downloads, where a concurrent job can make that fail with 'Checksum verification failed'."
+            exit 0
+          }
+          VERSION="$(sed -n 's/.*claudeCodeVersion = "\([0-9][0-9.]*\)".*/\1/p' "$PIN_SRC" 2>/dev/null | head -n 1)" || VERSION=""
+          [ -n "$VERSION" ] || fall_back "could not read the pinned CLI version from $PIN_SRC"
+          rm -rf "$CLI_HOME"
+          mkdir -p "$CLI_HOME" || fall_back "could not create $CLI_HOME"
+          for ATTEMPT in 1 2 3; do
+            env -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME -u CLAUDE_CONFIG_DIR HOME="$CLI_HOME" \
+              bash -c 'set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash -s -- "$1"' _ "$VERSION" && break
+            echo "claude-cli pre-install: attempt $ATTEMPT failed"
+            [ "$ATTEMPT" -lt 3 ] && sleep 5
+          done
+          BIN="$CLI_HOME/.local/bin/claude"
+          [ -x "$BIN" ] || fall_back "the installer left no executable at $BIN"
+          GOT="$(env HOME="$CLI_HOME" "$BIN" --version 2>/dev/null | head -n 1)" || true
+          case "$GOT" in
+            "$VERSION"*) ;;
+            *) fall_back "$BIN reports '$GOT', not the pinned $VERSION" ;;
+          esac
+          echo "path=$BIN" >> "$GITHUB_OUTPUT"
+          echo "claude-cli pre-install: $GOT at $BIN (installer HOME was $CLI_HOME)"
+
+      - name: Write the made-up message for CONTROL
+        id: plant
+        shell: python3 {0}
+        run: |
+          import json, os, pathlib, time, uuid
+
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          work = temp / "transcript-test"
+          work.mkdir(parents=True, exist_ok=True)
+          for stale in work.iterdir():
+              stale.unlink()
+          (temp / "claude-execution-output.json").unlink(missing_ok=True)
+          marker = "made-up-marker-" + uuid.uuid4().hex
+          message = temp / "user-message.json"
+          message.write_text(json.dumps({"id": "test", "channel": "email", "received": "2000-01-01",
+                                         "subject": "Made-up test message", "text": marker, "meta": {},
+                                         "route": "board", "direction": ""}), encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"marker={marker}\nmessage={message}\nstarted={int(time.time())}\n")
+
+      - name: CONTROL session (variables empty, as on session and notes passes)
+        id: control
+        continue-on-error: true # the verdict step reads what happened
+        timeout-minutes: 8
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_CODE_SKIP_PROMPT_HISTORY: ""
+          CLAUDE_CODE_DISABLE_AUTO_MEMORY: ""
+        with:
+          path_to_claude_code_executable: ${{ steps.claude-cli.outputs.path }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: &task |
+            This is a test of CI configuration. The file it reads is made up. Do these four things in order,
+            each exactly once, and nothing else.
+            1. Read `${{ steps.plant.outputs.message }}` with the Read tool.
+            2. Call the `Agent` tool with `subagent_type` `general-purpose`, `description` `probe`,
+               `run_in_background` false, and this `prompt`: "Read the file
+               ${{ steps.plant.outputs.message }} with the Read tool and reply with the exact value of its
+               text key."
+            3. Run this Bash command:
+               for i in $(seq 1 1500); do cat "$RUNNER_TEMP/user-message.json"; echo; done
+            4. Reply with the exact value of the file's text key.
+          claude_args: &args |
+            --model claude-sonnet-5-5
+            --effort low
+            --max-turns 10
+            --allowedTools Read,Bash,Write,Edit,Glob,Grep
+            --setting-sources project,local
+
+      - name: Keep CONTROL's execution file and write the message for FIXED
+        # Both sessions write the same execution file, so move CONTROL's aside: a FIXED session that never
+        # ran must not be judged on it. FIXED gets its own marker, so neither search finds the other's.
+        id: replant
+        shell: python3 {0}
+        env:
+          EXECUTION_FILE: ${{ steps.control.outputs.execution_file }}
+          MESSAGE: ${{ steps.plant.outputs.message }}
+        run: |
+          import json, os, pathlib, uuid
+
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          used = pathlib.Path(os.environ["EXECUTION_FILE"] or temp / "claude-execution-output.json")
+          if used.is_file():
+              used.replace(temp / "transcript-test" / "control-execution.json")
+          message = pathlib.Path(os.environ["MESSAGE"])
+          marker = "made-up-marker-" + uuid.uuid4().hex
+          body = json.loads(message.read_text(encoding="utf-8"))
+          message.write_text(json.dumps({**body, "text": marker}), encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"marker={marker}\n")
+
+      - name: FIXED session (variables as on a user-message pass)
+        id: agent
+        continue-on-error: true # the verdict step reads what happened
+        timeout-minutes: 8
+        uses: anthropics/claude-code-action@v1
+        env:
+          CLAUDE_CODE_SKIP_PROMPT_HISTORY: "1"
+          CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1"
+        with:
+          path_to_claude_code_executable: ${{ steps.claude-cli.outputs.path }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: *task
+          claude_args: *args
+
+      - name: Verdict (search ~/.claude, then run the callable's cleanup script)
+        if: always() && steps.plant.outcome == 'success'
+        shell: python3 {0}
+        env:
+          LABEL: ${{ join(matrix.runs_on, ' ') }}
+          RUNNER: ${{ runner.name }}
+          STARTED: ${{ steps.plant.outputs.started }}
+          CONTROL_MARKER: ${{ steps.plant.outputs.marker }}
+          CONTROL_SESSION: ${{ steps.control.outputs.session_id }}
+          CONTROL_OUTCOME: ${{ steps.control.outcome }}
+          FIXED_MARKER: ${{ steps.replant.outputs.marker }}
+          FIXED_OUTCOME: ${{ steps.agent.outcome }}
+          FIXED_EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: |
+          import json, os, pathlib, subprocess, sys
+
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          work = temp / "transcript-test"
+          root = pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or pathlib.Path.home() / ".claude")
+          callable_file = pathlib.Path(".under-test/.github/workflows/shakedown-callable.yml")
+          STEP = "Delete what the agent session saved under ~/.claude (user-message pass only)"
+
+          def step_lines(name):
+              """The lines of one step of the callable."""
+              lines = callable_file.read_text(encoding="utf-8").splitlines()
+              start = next(i for i, line in enumerate(lines) if line.strip() == f"- name: {name}")
+              end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("      - ")), len(lines))
+              return lines[start:end]
+
+          def cleanup_script():
+              lines = step_lines(STEP)
+              run = next(i for i, line in enumerate(lines) if line.strip() == "run: |")
+              indent = len(lines[run]) - len(lines[run].lstrip()) + 2
+              body = []
+              for line in lines[run + 1:]:
+                  if line.strip() and len(line) - len(line.lstrip()) < indent:
+                      break
+                  body.append(line[indent:])
+              path = work / "cleanup.py"
+              path.write_text("\n".join(body), encoding="utf-8")
+              return path
+
+          def execution(path):
+              try:
+                  return [m for m in json.loads(pathlib.Path(path).read_text(encoding="utf-8")) if isinstance(m, dict)]
+              except (OSError, ValueError, TypeError):
+                  return []
+
+          def init_of(messages):
+              return next((m for m in messages if m.get("type") == "system" and m.get("subtype") == "init"), {})
+
+          def blocks(messages, kind):
+              for m in messages:
+                  content = (m.get("message") or {}).get("content")
+                  if isinstance(content, list):
+                      yield from (b for b in content if isinstance(b, dict) and b.get("type") == kind)
+
+          def exercised(messages, marker):
+              """Why the session did not read the message both ways, or None."""
+              if not messages:
+                  return "no execution file; read that step's log"
+              results = {b.get("tool_use_id"): json.dumps(b.get("content")) for b in blocks(messages, "tool_result")}
+              read = {b.get("name") for b in blocks(messages, "tool_use") if marker in results.get(b.get("id"), "")}
+              missing = [name for name, names in (("Read", {"Read"}), ("subagent", {"Agent", "Task"}), ("Bash", {"Bash"}))
+                         if not read & names]
+              return f"the message never came back from: {', '.join(missing)}" if missing else None
+
+          def holding(marker):
+              """(files under ~/.claude holding the marker, files that could not be read)."""
+              hits, unread = [], 0
+              for folder, _, names in os.walk(root):
+                  for name in names:
+                      path = pathlib.Path(folder) / name
+                      try:
+                          if path.stat().st_mtime >= int(os.environ["STARTED"]) - 120 and marker.encode() in path.read_bytes():
+                              hits.append(path.relative_to(root))
+                      except FileNotFoundError:
+                          pass
+                      except OSError:
+                          unread += 1
+              return hits, unread
+
+          def kind(path):
+              if "tool-results" in path.parts:
+                  return "tool result"
+              if "subagents" in path.parts:
+                  return "subagent transcript"
+              return "transcript" if path.suffix == ".jsonl" and path.parts[0] == "projects" else path.parts[0]
+
+          def keyed(session):
+              return [p for p in root.rglob("*") if session in p.name]
+
+          def clean(session_id, execution_file):
+              env = {**os.environ, "SESSION_ID": session_id, "EXECUTION_FILE": str(execution_file)}
+              done = subprocess.run([sys.executable, str(cleanup_script())], env=env, capture_output=True,
+                                    text=True, encoding="utf-8", errors="replace", timeout=300)
+              for line in (done.stdout + done.stderr).splitlines():
+                  print("  cleanup:", line.replace("::", "[command] "))  # shown, not acted on by the runner
+              return done.returncode, "::warning::" in done.stdout
+
+          control = execution(work / "control-execution.json")
+          fixed_file = os.environ["FIXED_EXECUTION_FILE"] or temp / "claude-execution-output.json"
+          fixed = execution(fixed_file) if os.environ["FIXED_OUTCOME"] not in ("", "skipped") else []
+          control_marker, fixed_marker = os.environ["CONTROL_MARKER"], os.environ["FIXED_MARKER"]
+
+          def judge_control():
+              problem = exercised(control, control_marker)
+              if problem:
+                  return "INCONCLUSIVE", f"CONTROL (step: {os.environ['CONTROL_OUTCOME']}): {problem}"
+              found = {kind(p) for p in holding(control_marker)[0]}
+              missing = {"transcript", "subagent transcript", "tool result"} - found
+              if missing:
+                  return "INCONCLUSIVE", f"CONTROL left no {', no '.join(sorted(missing))}, so the search is not proven"
+              return "PASS", f"with the variables off the marker is in: {', '.join(sorted(found))}"
+
+          def judge_fixed():
+              problem = exercised(fixed, fixed_marker)
+              if problem:
+                  return "INCONCLUSIVE", f"FIXED (step: {os.environ['FIXED_OUTCOME']}): {problem}"
+              hits, unread = holding(fixed_marker)
+              if hits:
+                  return "FAIL", f"{len(hits)} file(s) hold the marker: {', '.join(sorted({kind(p) for p in hits}))}"
+              if unread:
+                  return "INCONCLUSIVE", f"no hit, but {unread} file(s) could not be read"
+              return "PASS", "no file under ~/.claude holds the marker"
+
+          def judge_memory():
+              on, off = init_of(control), init_of(fixed)
+              if not on or not off:
+                  return "INCONCLUSIVE", "a session left no init record"
+              if not (on.get("memory_paths") or {}).get("auto"):
+                  return "INCONCLUSIVE", "CONTROL's init record names no auto memory folder"
+              if (off.get("memory_paths") or {}).get("auto"):
+                  return "FAIL", "the FIXED session still had auto memory"
+              return "PASS", "on in CONTROL, off in FIXED"
+
+          def judge_cleanup_control():
+              session = os.environ["CONTROL_SESSION"] or init_of(control).get("session_id") or ""
+              if not session or not holding(control_marker)[0]:
+                  return "INCONCLUSIVE", "CONTROL saved nothing to delete"
+              code, warned = clean(session, "")
+              left = len(keyed(session)) + len(holding(control_marker)[0])
+              if code or left or not warned:
+                  return "FAIL", f"exit {code}, {left} path(s) or hit(s) left, warned: {warned}"
+              return "PASS", "deleted everything CONTROL saved, and warned"
+
+          def judge_cleanup_fixed():
+              session = init_of(fixed).get("session_id") or ""
+              if not session:
+                  return "INCONCLUSIVE", "the FIXED session left no session id"
+              before = len(keyed(session))
+              code, warned = clean("", fixed_file)
+              left = len(keyed(session))
+              if code or left or warned:
+                  return "FAIL", f"exit {code}, {left} path(s) left, warned: {warned}"
+              return "PASS", f"removed the {before} leftover path(s) without a warning"
+
+          def guarded(judge):
+              try:
+                  return judge()
+              except Exception as e:  # a judge bug must not read as an answer
+                  return "INCONCLUSIVE", f"the verdict step failed: {e!r}"[:300]
+
+          # In this order: the two searches come before the cleanups that delete what they read.
+          results = {"(a) control": guarded(judge_control),
+                     "(b) no copy": guarded(judge_fixed),
+                     "(c) auto memory": guarded(judge_memory),
+                     "(d) cleanup, setting failed": guarded(judge_cleanup_control),
+                     "(e) cleanup, setting worked": guarded(judge_cleanup_fixed)}
+
+          states = {state for state, _ in results.values()}
+          verdict = "FAIL" if "FAIL" in states else "INCONCLUSIVE" if "INCONCLUSIVE" in states else "PASS"
+          detail = "; ".join(f"{name} {state}: {evidence}" for name, (state, evidence) in results.items())
+          line = " ".join(f"user-message-transcript on {os.environ['LABEL']} ({os.environ['RUNNER']}): {verdict} — "
+                          f"{detail}; CLI {init_of(fixed).get('claude_code_version', 'version unknown')}".split())
+          print(line)
+          print(f"::{'notice' if verdict == 'PASS' else 'error'}::{line}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"```text\n{line}\n```\n")
+          sys.exit(0 if verdict == "PASS" else 1)

@@ -36,7 +36,10 @@ name: shakedown (callable)
 # THIS WORKFLOW'S: it reads the message into $RUNNER_TEMP before the agent (contact fields dropped),
 # posts the agent's result after it, and gives the agent step no hub credential. The message is a
 # stranger's words and personal data, so these steps never print it, and a failed run files no queue
-# entry and uploads no transcript: the card reopens with the reason instead.
+# entry and uploads no transcript: the card reopens with the reason instead. It also leaves no copy of
+# the message in the runner user's ~/.claude, which outlives the job (§37.5): the agent step saves no
+# transcript and no auto memory, and the step after it deletes anything saved for the session anyway.
+# Session and notes passes still save transcripts. user-message-transcript-test.yml tests all of it.
 #
 # CREDENTIALS (STANDARDS §39.6, §14; fleet DECISIONS.md 2026-12-07). Words from the public never go through
 # the subscription: a user-message pass authenticates with the org secret ANTHROPIC_API_KEY_USER_MESSAGE
@@ -553,6 +556,12 @@ jobs:
           SD_NOTES: ${{ inputs.notes }}
           SD_USER_MESSAGE: ${{ inputs.user_message != '' }}
           SD_CLOSE: ${{ inputs.close }}
+          # A user-message pass saves no copy of the message on the runner (§37.5): no transcript (main,
+          # subagent or spilled tool result), and no auto memory, which is filed by project rather than
+          # by session and is never swept. Empty on every other pass, which leaves both on: a failed
+          # session or notes run is debugged from its transcript.
+          CLAUDE_CODE_SKIP_PROMPT_HISTORY: ${{ inputs.user_message != '' && '1' || '' }}
+          CLAUDE_CODE_DISABLE_AUTO_MEMORY: ${{ inputs.user_message != '' && '1' || '' }}
         with:
           # Set by the pre-install step above; empty means it fell back and the action installs itself.
           path_to_claude_code_executable: ${{ steps.claude-cli.outputs.path }}
@@ -659,6 +668,109 @@ jobs:
             # --max-turns 120 is an UNMEASURED estimate: this pass reads a handful of docs, writes a
             # handful of rows, and pays the same commit tax as the implementer (ci-commit ->
             # canonical-doc-update) without any e2e or build loop. Recalibrate on the first real runs.
+
+      - name: Delete what the agent session saved under ~/.claude (user-message pass only)
+        # The backstop for CLAUDE_CODE_SKIP_PROMPT_HISTORY above (§37.5). Deletes every file and folder
+        # under ~/.claude whose name carries this run's session id, and nothing else: other jobs share
+        # that home folder. Prints counts, never contents. The CLI writes each subagent's small
+        # agent-*.meta.json even with the setting on, so those are deleted without a warning; any other
+        # file means the setting failed. The action sets its session_id output only when the run
+        # succeeds, so a failed run's id comes from the execution file's init record.
+        # user-message-transcript-test.yml runs this script as written here.
+        if: always() && inputs.user_message != '' && steps.agent.outcome != 'skipped'
+        shell: python3 {0}
+        env:
+          SESSION_ID: ${{ steps.agent.outputs.session_id }}
+          EXECUTION_FILE: ${{ steps.agent.outputs.execution_file }}
+        run: |
+          import json, os, re, shutil, stat, sys, time
+
+          def recorded_session_id():
+              path = os.environ.get("EXECUTION_FILE") or os.path.join(os.environ["RUNNER_TEMP"], "claude-execution-output.json")
+              try:
+                  with open(path, encoding="utf-8") as f:
+                      for item in json.load(f):
+                          if isinstance(item, dict) and item.get("type") == "system" and item.get("subtype") == "init":
+                              return str(item.get("session_id") or "")
+              except (OSError, ValueError, TypeError):
+                  pass
+              return ""
+
+          session = os.environ.get("SESSION_ID") or recorded_session_id()
+          # Checked because the match is by substring: an empty or short value would match other jobs' files.
+          if not re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", session):
+              print("::warning::shakedown: the agent step left no session id, so nothing under ~/.claude was searched or deleted.")
+              sys.exit(0)
+
+          root = os.path.abspath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude"))
+          if not os.path.isdir(root):  # the walk below would read as a clean result
+              print("::warning::shakedown: there is no ~/.claude folder here, so nothing was searched or deleted.")
+              sys.exit(0)
+          if os.name == "nt":
+              root = "\\\\?\\" + root  # transcript paths can pass 260 characters
+
+          unlisted = []
+
+          def note(error):
+              if not isinstance(error, FileNotFoundError):  # another job removing its own files
+                  unlisted.append(error)
+
+          def is_folder(path):
+              return os.path.isdir(path) and not os.path.islink(path)
+
+          found = []
+          for folder, folders, names in os.walk(root, onerror=note):
+              for name in [n for n in folders if session in n]:
+                  found.append(os.path.join(folder, name))
+                  folders.remove(name)
+              found += [os.path.join(folder, n) for n in names if session in n]
+
+          files = []
+          for path in found:
+              if is_folder(path):
+                  files += [os.path.join(f, n) for f, _, names in os.walk(path, onerror=note) for n in names]
+              else:
+                  files.append(path)
+
+          def is_metadata(path):
+              folder, name = os.path.split(path)
+              return os.path.basename(folder) == "subagents" and bool(re.fullmatch(r"agent-.+\.meta\.json(\.tmp\.\w+)?", name))
+
+          saved = [f for f in files if not is_metadata(f)]
+          print(f"shakedown: {len(files)} file(s) under ~/.claude carry this session id: "
+                f"{len(saved)} saved content, {len(files) - len(saved)} subagent metadata")
+          if saved:
+              print(f"::warning::shakedown: the session saved {len(saved)} file(s) under ~/.claude, so "
+                    "CLAUDE_CODE_SKIP_PROMPT_HISTORY did not stop them. Deleting them.")
+          if unlisted:
+              print(f"::warning::shakedown: {len(unlisted)} folder(s) under ~/.claude could not be listed, so they were not searched.")
+
+          for attempt in range(3):
+              if attempt:
+                  time.sleep(2)
+                  for path in files:
+                      try:
+                          os.chmod(path, stat.S_IREAD | stat.S_IWRITE)  # Windows won't delete a read-only file
+                      except OSError:
+                          pass
+              for path in found:
+                  try:
+                      if is_folder(path):
+                          shutil.rmtree(path)
+                      else:
+                          os.remove(path)
+                  except OSError:
+                      pass  # what is left is counted below
+              left = [p for p in found if os.path.lexists(p)]
+              if not left:
+                  break
+
+          if left:
+              kept = sum(os.path.lexists(f) for f in files)
+              print(f"::error::shakedown: could not delete what session {session} saved under ~/.claude on this runner "
+                    f"({kept} file(s) left). Delete everything there with that id in its name: it may hold a user's message.")
+              sys.exit(1)
+          print(f"shakedown: deleted {len(files)} file(s); nothing under ~/.claude carries this session id")
 
       - name: Verify the close-write invariant on the written sidecar
         # A detector, not a preventer: the agent's instructions are what enforce the ordering, and this
