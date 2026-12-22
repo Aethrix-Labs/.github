@@ -796,7 +796,17 @@ jobs:
             BODY="$RUNNER_TEMP/baseline-pr-body.md"
             printf 'security-baseline run %s routed findings into docs/backlog.json. baseline-summary.md was not produced; see the run for the summary.\n' "$GITHUB_RUN_ID" > "$BODY"
           fi
-          PR_URL="$(GH_TOKEN="$APP_TOKEN" gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file "$BODY")"
+          PR_URL="$(GH_TOKEN="$APP_TOKEN" gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file "$BODY")" || {
+            # GitHub can open the PR and still answer 502. Failing then would leave it without the labels
+            # below, and the hub would never merge it. So look for it before giving up, as the App still.
+            CREATE_RC=$?
+            PR_URL="$(GH_TOKEN="$APP_TOKEN" gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // empty')" || PR_URL=""
+            if [ -z "$PR_URL" ]; then
+              echo "::error::gh pr create failed and no open PR was found for $BRANCH (or the list could not be read). The routed docs/backlog.json is in the backlog-routed artifact."
+              exit "$CREATE_RC"
+            fi
+            echo "::warning::gh pr create failed (exit $CREATE_RC), but $PR_URL is open for $BRANCH; carrying on to the labels."
+          }
           PR_NUM="${PR_URL##*/}"
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
           echo "Opened $PR_URL"
