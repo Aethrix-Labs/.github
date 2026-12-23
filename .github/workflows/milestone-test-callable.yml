@@ -12,6 +12,9 @@ name: milestone-test (callable)
 # ci-commit. Emits a `follow-up` ONLY when something actually needs Seth; a clean session
 # emits nothing, which is the whole point of the mode.
 #
+# The run's colour says whether the work landed. The agent step succeeds whenever the session stops
+# cleanly, so the skill also records an outcome file and the "Report the outcome" step reads it.
+#
 # Requires these bundles vended to fleet-skills `ci/`, reached at .fleet-ci/ci/<name>/:
 # milestone-test, shakedown, ci-commit (incl. PACKETS.md — the `verification-unavailable`
 # template), and implementer (its tooling-probe.mjs, run pre-agent and by the skill's Step 0).
@@ -650,6 +653,12 @@ jobs:
           [ "$failed" -eq 0 ] || exit 1
           echo "checkout's git credential is removed from the workspace and .fleet-ci (verified)"
 
+      - name: Clear an earlier job's files
+        # A self-hosted runner does not reliably empty RUNNER_TEMP between jobs. An old transcript would be
+        # classified and uploaded as this run's, and an old outcome file would turn a dead run green.
+        shell: bash
+        run: rm -f -- "$RUNNER_TEMP/claude-execution-output.json" "$RUNNER_TEMP/milestone-test-outcome.json"
+
       - name: Run milestone-test agent
         id: agent
         uses: anthropics/claude-code-action@v1
@@ -675,6 +684,9 @@ jobs:
           # reports no simulator) instead of thrashing against one.
           MT_MOBILE_CAPABLE: ${{ inputs.runner_label == 'fleet-mac' && '1' || '0' }}
           MT_ARTIFACT_DIR: ${{ github.workspace }}/.milestone-test-artifacts
+          # The skill writes its outcome here as its last action (MODE_A.md "The outcome file"), and the
+          # CI Stop hook (ci-hooks) refuses the agent's first stop while the file is missing.
+          FLEET_CI_OUTCOME_FILE: ${{ runner.temp }}/milestone-test-outcome.json
         with:
           # Set by the pre-install step above; empty means it fell back and the action installs itself.
           path_to_claude_code_executable: ${{ steps.claude-cli.outputs.path }}
@@ -756,6 +768,62 @@ jobs:
             # route what it has rather than grind into a max-turns death — NOT raising
             # this further.
 
+      - name: Report the outcome
+        # The outcome file decides whether the work landed: an agent that stops cleanly is a success
+        # whatever it achieved (sobriety-tracker run 51324693660 could not commit and still showed green).
+        # The four blocked-* values that stay green are deliberate stops that file their own hub entry.
+        # `recorded` means the file was readable and named a known outcome, landed or not.
+        id: report
+        if: always() && steps.agent.outcome != 'skipped'
+        shell: python3 {0}
+        env:
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
+        run: |
+          import json, os, pathlib, sys
+
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "milestone-test-outcome.json"
+          green = ("committed", "routed", "committed-and-routed", "nothing-to-verify", "blocked-tooling",
+                   "blocked-no-harness", "blocked-credentials", "blocked-turn-reserve")
+
+          def one_line(value):
+              # Agent-written text: one line, capped, and encodable (a lone surrogate would crash the write).
+              text = " ".join(value.split())[:500] if isinstance(value, str) else ""
+              return text.encode("utf-8", "replace").decode("utf-8")
+
+          outcome, summary, pr_url, recorded, error = "", "", "", False, ""
+          try:
+              data = json.loads(path.read_text(encoding="utf-8-sig"))
+              outcome = one_line(data["outcome"])
+              summary, pr_url = one_line(data.get("summary")), one_line(data.get("pr_url"))
+          except FileNotFoundError:
+              error = "Agent death: the run recorded no outcome."
+          except (OSError, ValueError, KeyError, TypeError):
+              error = "Agent death: the outcome file could not be parsed."
+          else:
+              recorded = outcome in green or outcome == "blocked-commit"
+              if not recorded:
+                  error = f"milestone-test recorded an unknown outcome ({outcome or 'empty'}), so the work may not have landed."
+              elif outcome == "blocked-commit":
+                  error = f"milestone-test could not commit, so the session's work did not land: {summary}"
+              elif outcome in ("committed", "committed-and-routed") and not pr_url:
+                  error = f"milestone-test recorded {outcome} with no pr_url, so nothing landed: {summary}"
+
+          lines = ["## milestone-test", "", f"- **outcome:** `{outcome or 'none'}`",
+                   f"- **summary:** {summary or '(none given)'}", f"- **pr_url:** {pr_url or '(none)'}"]
+          if os.environ["AGENT_OUTCOME"] != "success":
+              lines.append(f"- **agent step:** {os.environ['AGENT_OUTCOME']}")
+          if error:
+              lines += ["", error]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+
+          if recorded:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"recorded=true\noutcome={outcome}\n")
+          if error:
+              print("::error::" + error.replace("%", "%25"))
+              sys.exit(1)
+
       - name: Collect session artifacts
         # Copies the screenshots and reports to a visible folder under runner.temp for the upload below.
         # upload-artifact skips dot-folders by default, so listing .milestone-test-artifacts directly
@@ -818,10 +886,15 @@ jobs:
           retention-days: 30
 
       - name: Emit failure queue entry on agent death
-        # The agent step failed before its own exit path — surface it so a closed milestone
-        # doesn't silently go untested. The cause is read off the agent's result object, not assumed.
+        # The agent step failed, or it succeeded and left no readable outcome: either way the session never
+        # reached its exit path, so surface it rather than let a closed milestone silently go untested.
+        # Not for blocked-commit, whatever the step's outcome: ci-commit already filed that card. The cause
+        # is read off the agent's result object, not assumed.
         id: failure-entry
-        if: failure() && steps.agent.outcome == 'failure'
+        if: >-
+          failure() && steps.report.outputs.outcome != 'blocked-commit' &&
+          (steps.agent.outcome == 'failure' ||
+          (steps.agent.outcome == 'success' && steps.report.outputs.recorded != 'true'))
         env:
           # The action's transcript (a JSON array of SDK messages; the last `result` message carries
           # subtype / is_error / num_turns). Empty when the action died before writing it.
@@ -887,7 +960,8 @@ jobs:
           #   usage-limit api_error_status 429, or api_error usage_limit_reached: the Claude usage limit stopped the
           #               run (is_error true, subtype success). 529 overloaded and other API errors stay `crash`
           #   crash       is_error true, a non-success subtype, or no result object in the transcript
-          #   clean-exit  subtype success, is_error false, turns well under the cap
+          #   clean-exit  subtype success, is_error false, turns well under the cap. The agent step may have
+          #               succeeded (no readable outcome) or failed, so its text says which
           #   pre-flight  the agent step failed and no transcript exists: the action died in its own setup,
           #               before the agent started
           #   unknown     a transcript exists but jq is unavailable or a field would not parse
@@ -976,7 +1050,7 @@ jobs:
           # or its own setup failed), so the phase-based advice below would be a wrong guess.
           # Keep the quoting simple: these strings are interpolated into the JSON body below.
           # A usage limit hit before the first breadcrumb is not a startup failure: it takes the cause text.
-          if [ "$LAST_PHASE" = "unknown" ] && [ -z "${AGENT_CONCLUSION:-}" ] && [ "$CAUSE" != "usage-limit" ]; then
+          if [ "$LAST_PHASE" = "unknown" ] && [ -z "${AGENT_CONCLUSION:-}" ] && [ "$CAUSE" != "usage-limit" ] && [ "${AGENT_OUTCOME:-}" != "success" ]; then
             TITLE="[$SLUG] milestone-test did not start on ${MT_MILESTONE} - the milestone is UNTESTED"
             ATTEMPT="claude-code-action failed at startup, before any skill phase ran (no phase breadcrumb, no agent result). Usually the action rejected the trigger event (Unsupported event type) or its setup failed; it is not a large-diff, e2e or Playwright failure. Event: ${GITHUB_EVENT_NAME}. Run: $RUN_URL"
             ASK="${MT_MILESTONE} has NOT been tested. Read the first lines of the failing step to confirm the cause, then choose: fix the trigger (the session must run under workflow_dispatch, not push) and re-dispatch milestone-test for ${MT_MILESTONE}, or run milestone-test interactively (Mode B) in this repo."
@@ -989,6 +1063,12 @@ jobs:
           else
             TITLE="[$SLUG] milestone-test failed on ${MT_MILESTONE}"
             ASK="Inspect the run log, then run milestone-test interactively for ${MT_MILESTONE} or re-dispatch the workflow"
+            # A successful agent step with no readable outcome: the work may be partly in a PR already.
+            STEP_STATE="the step is marked failed"
+            if [ "${AGENT_OUTCOME:-}" = "success" ]; then
+              STEP_STATE="it left no readable outcome file (missing, unparseable or an unknown outcome), so nothing shows the work landed"
+              ASK="Check whether the run opened a PR for ${MT_MILESTONE}. If it did not, run milestone-test interactively for ${MT_MILESTONE} or re-dispatch the workflow"
+            fi
             # Only what the result object supports is asserted; the phase advice (large diff, thrashing
             # spec) is reserved for an actual max-turns death.
             case "$CAUSE" in
@@ -1010,17 +1090,20 @@ jobs:
               clean-exit)
                 if [ -n "$BG_WAIT" ]; then
                   # Signature of STANDARDS 28.6 (a headless agent has no next turn).
-                  ATTEMPT="The agent's result object reports success (result subtype success, is_error false, ${R_TURNS} of ${CAP} turns, well under the cap, stop_reason ${R_STOP:-unreported}) yet the step is marked failed: the agent spawned ${R_BG} subagent(s) in the background, none completed (${R_DONE} completed), and it ended its turn waiting for one. A headless session has no next turn, so that ended the session without running its exit path (STANDARDS 28.6)."
+                  ATTEMPT="The agent's result object reports success (result subtype success, is_error false, ${R_TURNS} of ${CAP} turns, well under the cap, stop_reason ${R_STOP:-unreported}) yet ${STEP_STATE}: the agent spawned ${R_BG} subagent(s) in the background, none completed (${R_DONE} completed), and it ended its turn waiting for one. A headless session has no next turn, so that ended the session without running its exit path (STANDARDS 28.6)."
                   RECO="Died at phase '${LAST_PHASE}'. Not a budget or infra failure: do not treat it as one. The fix is the skill's dispatch instruction (STANDARDS 28.6), and a re-dispatch before that fix lands stops the same way; running the session interactively (Mode B) has a next turn and is not affected. Any specs or fixes the agent wrote were in the runner workspace and are gone unless it committed or pushed them; the agent's final message in the transcript artifact should say what it was waiting for."
                 else
-                  ATTEMPT="The agent's result object reports success (result subtype success, is_error false, ${R_TURNS} of ${CAP} turns, well under the cap) yet the step is marked failed."
-                  RECO="Not a budget or infra failure. Read the run log around the end of the agent step, and the agent's final message in the transcript artifact, to see why the step was marked failed (last phase '${LAST_PHASE}')."
+                  ATTEMPT="The agent's result object reports success (result subtype success, is_error false, ${R_TURNS} of ${CAP} turns, well under the cap) yet ${STEP_STATE}."
+                  RECO="Not a budget or infra failure. Read the run log around the end of the agent step, and the agent's final message in the transcript artifact, to see why the session did not finish cleanly (last phase '${LAST_PHASE}')."
                 fi ;;
               pre-flight)
                 ATTEMPT="$PF_ATTEMPT"
                 RECO="$PF_RECO" ;;
               *)
                 ATTEMPT="claude-code-action failed before the skill's own exit path; cause unknown (the agent step's result object could not be read from this job)."
+                if [ "${AGENT_OUTCOME:-}" = "success" ]; then
+                  ATTEMPT="The agent step succeeded but ${STEP_STATE}; cause unknown (its result object could not be read from this job)."
+                fi
                 RECO="Cause unknown - read the run log (and the transcript artifact, if one is attached) before choosing between re-dispatching and running the session interactively. The last phase reached was '${LAST_PHASE}'." ;;
             esac
             ATTEMPT="${ATTEMPT} Last phase reached: ${LAST_PHASE}. Run: ${RUN_URL}"
@@ -1081,7 +1164,7 @@ jobs:
         # not the agent's final message, and the transcript is deleted with the runner's temp dir.
         # An artifact rather than show_full_output: true — that would print every tool result,
         # secrets included, into a log anyone with read access can open. The guard above sets
-        # `transcript_path` only when it ran, i.e. the agent step failed.
+        # `transcript_path` only when it ran, i.e. the agent step failed or left no readable outcome.
         if: always() && steps.failure-entry.outputs.transcript_path != ''
         uses: actions/upload-artifact@v7
         continue-on-error: true
