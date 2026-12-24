@@ -193,6 +193,10 @@ jobs:
               for name in ("CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md", ".claude/rules/**")
           ]
 
+          # --setting-sources drops the user source, and the CLI then skips its transcript cleanup
+          # unless an enabled source sets this. Without it ~/.claude grows forever on the runner.
+          settings["cleanupPeriodDays"] = 30
+
           out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ci-agent-settings.json"
           out.write_text(json.dumps(settings, indent=2), encoding="utf-8")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
