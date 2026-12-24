@@ -32,7 +32,9 @@ name: shakedown (callable)
 # THE USER-MESSAGE PASS (STANDARDS §23.6 "The user-message pass", §37.4). With `user_message` set,
 # the same job files one message from a product's user as Seth routed it (`route`, `direction`). It
 # takes no `session`, no `close` and no `notes`, and commits on shakedown-user-message/<run id>; while
-# a PR on that prefix is open the agent does not run and the hub is told it is busy. ALL HUB I/O IS
+# a PR on that prefix is open the agent does not run and the hub is told it is busy, naming that PR.
+# When a pass dies after opening its own PR, the card's error names that PR. It is never filed from the
+# PR, which may be incomplete: a filed result closes the card. ALL HUB I/O IS
 # THIS WORKFLOW'S: it reads the message into $RUNNER_TEMP before the agent (contact fields dropped),
 # posts the agent's result after it, and gives the agent step no hub credential. The message is a
 # stranger's words and personal data, so these steps never print it, and a failed run files no queue
@@ -223,15 +225,16 @@ jobs:
               exit 1
             fi
             # Two passes would allocate the same BL- or RB- id. A failed read never reads as "no PR".
-            if ! HEADS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" --jq '.[].head.ref')"; then
+            if ! PULLS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" --jq '.[] | "\(.number) \(.head.ref)"')"; then
               echo "::error::shakedown: could not read the open pull requests for $GITHUB_REPOSITORY, so the user-message pass cannot tell whether an earlier one is still open. Failing rather than assuming there is none."
               exit 1
             fi
-            OPEN_BRANCH="$(printf '%s\n' "$HEADS" | grep -m1 '^shakedown-user-message/' || true)"
-            if [ -n "$OPEN_BRANCH" ]; then
-              # Not a failure: the agent is skipped and the last step tells the hub it is busy.
-              echo "::warning::shakedown: a user-message PR is still open on branch '$OPEN_BRANCH'; not running the agent."
+            OPEN_PR="$(printf '%s\n' "$PULLS" | grep -m1 -E '^[0-9]+ shakedown-user-message/' || true)"
+            if [ -n "$OPEN_PR" ]; then
+              # Not a failure: the agent is skipped and the last step tells the hub it is busy, and which PR.
+              echo "::warning::shakedown: a user-message PR is still open (#${OPEN_PR%% *}) on branch '${OPEN_PR#* }'; not running the agent."
               echo "busy=true" >> "$GITHUB_OUTPUT"
+              echo "busy_pr=${OPEN_PR%% *}" >> "$GITHUB_OUTPUT"
             fi
             echo "status_before=user-message" >> "$GITHUB_OUTPUT"
             exit 0
@@ -890,10 +893,14 @@ jobs:
 
       - name: Report the user-message result to the hub (user-message pass only)
         # The hub's card waits on this, so it runs whatever happened above. It posts the agent's
-        # result file; a busy pre-flight, or a missing or unreadable file, posts an error instead.
-        # Only the row id and the route are printed: `note` and `error` are the agent's free text
-        # about a user's message. A refused post fails the job, because a row may exist that the card
-        # does not know about. Same retry rule as the read above.
+        # result file unchanged; a busy pre-flight, or a missing or unreadable file, posts an error
+        # instead. Busy names the open PR. With no usable file, the agent may have died between opening
+        # its PR and writing the file, so this looks for an open PR on this run's branch and names it.
+        # It never builds a row_id from that PR. A failed lookup logs a warning and the plain error is
+        # posted: the lookup never stops the report.
+        # Only the row id, the route and a PR number are printed: `note` and `error` are the agent's
+        # free text about a user's message. A refused post fails the job, because a row may exist that
+        # the card does not know about. Same retry rule as the read above.
         if: always() && inputs.user_message != ''
         shell: python3 {0}
         env:
@@ -901,8 +908,10 @@ jobs:
           HUB_URL: ${{ inputs.hub_url }}
           QUEUE_SERVICE_ROLE_KEY: ${{ secrets.QUEUE_SERVICE_ROLE_KEY }}
           BUSY: ${{ steps.preflight.outputs.busy }}
+          BUSY_PR: ${{ steps.preflight.outputs.busy_pr }}
+          GH_TOKEN: ${{ github.token }} # the open-PR lookup only
         run: |
-          import http.client, json, os, pathlib, re, sys, time, urllib.error, urllib.request
+          import http.client, json, os, pathlib, re, sys, time, urllib.error, urllib.parse, urllib.request
 
           temp = pathlib.Path(os.environ["RUNNER_TEMP"])
           filed = temp / "user-message-filed.json"
@@ -913,18 +922,54 @@ jobs:
               print("::warning::shakedown: user_message is not a message id, so there is no card to report to.")
               sys.exit(0)
 
+          def own_open_pr():
+              """The number of the open PR on this run's branch, or None. Never raises."""
+              for attempt in range(3):
+                  try:
+                      repo = os.environ["GITHUB_REPOSITORY"]
+                      branch = f"shakedown-user-message/{os.environ['GITHUB_RUN_ID']}"
+                      query = urllib.parse.urlencode({"state": "open", "head": f"{repo.split('/')[0]}:{branch}"})
+                      request = urllib.request.Request(
+                          f"{os.environ.get('GITHUB_API_URL') or 'https://api.github.com'}/repos/{repo}/pulls?{query}",
+                          headers={
+                              "Accept": "application/vnd.github+json",
+                              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                              "User-Agent": "aethrix-fleet-ci/1.0 (shakedown-callable)",
+                          },
+                      )
+                      with urllib.request.urlopen(request, timeout=15) as reply:
+                          pulls = json.load(reply)
+                      # Checked again: the filter names an owner and a branch, never which repo the branch is in.
+                      return next((int(pull["number"]) for pull in pulls if pull["head"]["ref"] == branch
+                                   and ((pull["head"]["repo"] or {}).get("full_name") or "").lower() == repo.lower()), None)
+                  except Exception as error:  # whatever went wrong, the report below must still go out
+                      code = getattr(error, "code", None)
+                      if attempt == 2 or (isinstance(code, int) and code < 500):
+                          why = f"HTTP {code}" if code else type(error).__name__
+                          print(f"::warning::shakedown: could not look up whether this run left a PR open ({why}).")
+                          return None
+                      time.sleep((2, 4)[attempt])
+
           busy = os.environ.get("BUSY") == "true"
+          busy_pr = os.environ.get("BUSY_PR", "")
+          busy_pr = f" (#{busy_pr})" if re.fullmatch(r"[0-9]+", busy_pr) else ""
+          left_open = None
           result = None
           if busy:
-              result = {"error": "busy: an earlier user-message PR is still open"}
+              result = {"error": f"busy: an earlier user-message PR is still open{busy_pr}"}
           elif filed.is_file():
               try:
                   result = json.loads(filed.read_text(encoding="utf-8-sig"))
               except (OSError, ValueError):
                   print("::warning::shakedown: user-message-filed.json is not readable JSON.")
           if not isinstance(result, dict):
-              result = {"error": "the pass wrote no result"}
               print("::warning::shakedown: the pass wrote no result.")
+              left_open = own_open_pr()
+              if left_open:
+                  result = {"error": f"the pass opened PR #{left_open} but stopped before reporting. "
+                                     "Check it, then merge it or close it, and file this message again."}
+              else:
+                  result = {"error": "the pass wrote no result"}
 
           row = str(result.get("row_id", ""))
           row = row if re.fullmatch(r"(BL-|RB-|M)\d+", row) else ""
@@ -933,7 +978,9 @@ jobs:
           if row:
               outcome = f"{row} (route taken: {taken})"
           elif busy:
-              outcome = "not run: an earlier user-message PR is still open"
+              outcome = f"not run: an earlier user-message PR is still open{busy_pr}"
+          elif left_open:
+              outcome = f"not filed: the pass left PR #{left_open} open"
           else:
               outcome = "not filed"
 
