@@ -887,7 +887,7 @@ jobs:
           name: milestone-test-${{ inputs.milestone }}
           path: ${{ runner.temp }}/milestone-test-upload/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
 
       - name: Emit failure queue entry on agent death
         # The agent step failed, or it succeeded and left no readable outcome: either way the session never

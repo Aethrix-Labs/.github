@@ -1029,8 +1029,8 @@ jobs:
           UI_SELF_CHECK_MOBILE: ${{ inputs.runner_label == 'fleet-mac' && '1' || '0' }}
           # Where this run's UI self-check screenshots end up (STANDARDS §28.6, §23.9 Track A): the
           # "Upload this run's UI self-check files" step below publishes them as an artifact of this
-          # name, kept 30 days, and the PR body cites it as "artifact `$UI_SELF_CHECK_ARTIFACT` on
-          # $UI_SELF_CHECK_RUN_URL (30 days)". The agent reads these two from its env rather than
+          # name, kept 7 days, and the PR body cites it as "artifact `$UI_SELF_CHECK_ARTIFACT` on
+          # $UI_SELF_CHECK_RUN_URL (7 days)". The agent reads these two from its env rather than
           # from GITHUB_*, because whether the CLI's Bash tool inherits the action's process env is
           # not settled (see RUNNER_TEMP below). UI_SELF_CHECK_ARTIFACT must equal the upload step's
           # `name`; change them together.
@@ -2374,7 +2374,7 @@ jobs:
       - name: Upload this run's UI self-check files
         id: ui-self-check-upload
         # The only place a verification screenshot survives once ci-commit stops committing them
-        # (STANDARDS §28.6: a GitHub Actions artifact, 30 days). Until that change ships, runs both
+        # (STANDARDS §28.6: a GitHub Actions artifact, 7 days). Until that change ships, runs both
         # commit and upload; the overlap is expected. `name` must equal UI_SELF_CHECK_ARTIFACT on the
         # agent step, because the PR body cites that name. One run is one plan step is at most one PR,
         # so one artifact per run attempt is the whole contract. Never a gate: continue-on-error, and
@@ -2386,7 +2386,7 @@ jobs:
           name: ui-self-check-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ui-self-check-upload/
           if-no-files-found: ignore
-          retention-days: 30
+          retention-days: 7
 
       - name: Stop the GitHub token re-minter and remove its token
         # Pairs with "Start the GitHub token re-minter" above; keep it the last step but one (only "Release
